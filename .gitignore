@@ -3,3 +3,8 @@ Lilu.kext
 MacKernelSDK
 __pycache__/
 .DS_Store
+
+# Local build outputs & SDKs (keep OneDrive clean if desired, build/ excluded from git)
+build/
+MacKernelSDK/
+Lilu.kext/

@@ -16,8 +16,10 @@ inline LinkPlan linkPlan(const Profile &p) {
     if(!p.valid() || p.lanes!=4 || p.byteClock!=0 || !p.mode.valid() ||
        p.clockPrepareZero<p.clockPrepare || p.hsPrepareZero<p.hsPrepare)return r;
     const auto &m=p.mode;
-    const uint64_t afe=uint64_t(m.clockKHz)*6;
-    if(afe>UINT32_MAX)return r;
+    const uint64_t afe=(p.dualLink && p.commandMode) ?
+        uint64_t(p.linkClockKHz ? p.linkClockKHz : m.clockKHz) :
+        uint64_t(m.clockKHz)*6;
+    if(!afe || afe>UINT32_MAX)return r;
     r.afeKHz=uint32_t(afe);r.portKHz=r.afeKHz/5;
     // ADL-P/N escape word clock divider must be odd, >=3, <=20 MHz.
     auto word=(afe+159999)/160000;word|=1;if(word<3)word=3;

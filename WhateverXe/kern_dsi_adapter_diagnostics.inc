@@ -230,11 +230,104 @@ static bool dsiIRQLiveSerialize(void *,void *,OSSerialize *serializer) {
     const bool ok=data->serialize(serializer);data->release();return ok;
 }
 
+static bool dsiLiveMMIOSerialize(void *,void *,OSSerialize *serializer) {
+    auto &c=display13FBPower;
+    if(!c.lock)return false;
+    uint32_t record[52] {1};
+    IOLockLock(c.lock);
+    if(c.map && c.map->getVirtualAddress() && c.map->getLength()==0x1000000 &&
+       c.engineEnabled && !c.bridge.state.suspended) {
+        auto base=reinterpret_cast<volatile uint8_t *>(c.map->getVirtualAddress());
+        auto rd=[base](uint32_t reg) -> uint32_t {
+            return *reinterpret_cast<volatile uint32_t *>(base+reg);
+        };
+        const auto wells=rd(0x45404);
+        record[1]=1;record[2]=wells;
+        if(Display13FBIRQ::powered(wells,0)) {
+            record[1]=2;
+            static constexpr uint32_t regs[48] {
+                0x46000,0x45004,0x45270,0x4438C,0x45008,0x44FE8,0x70028,0x70008,
+                0x70040,0x70180,0x70188,0x70190,0x7019C,0x701AC,0x701CC,0x7027C,
+                0x7017C,0x70080,0x70084,0x700AC,
+                0x70240,0x70244,0x70248,0x7024C,0x70250,0x70254,0x70258,0x7025C,0x70268,
+                0x70140,0x70158,0x7015C,0x70168,
+                0x6B000,0x6B800,0x6B034,0x6B834,0x6B070,0x6B870,0x6B074,0x6B874,
+                0x7B008,0x7B808,0x78000,0x78004,
+                0x44400,0x44404,0x44408
+            };
+            for(unsigned i=0;i<48;++i)record[4+i]=rd(regs[i]);
+            record[3]=rd(0x4440C);
+        }
+    }
+    IOLockUnlock(c.lock);
+    auto data=OSData::withBytes(record,sizeof(record));if(!data)return false;
+    const bool ok=data->serialize(serializer);data->release();return ok;
+}
+
+#ifdef KERNEL
+static bool dsiPAT5Serialize(void *,void *,OSSerialize *serializer) {
+    uint32_t copy[24] {};
+    for(unsigned i=0;i<24;++i)copy[i]=__atomic_load_n(&wexDSIPatRecord[i],__ATOMIC_ACQUIRE);
+    auto data=OSData::withBytes(copy,sizeof(copy));if(!data)return false;
+    const bool ok=data->serialize(serializer);data->release();return ok;
+}
+static bool dsiFlipDiagSerialize(void *,void *,OSSerialize *serializer) {
+    uint32_t copy[16] {};
+    for(unsigned i=0;i<16;++i)copy[i]=__atomic_load_n(&wexDSIFlipDiag[i],__ATOMIC_ACQUIRE);
+    auto &c=display13FBPower;
+    if(c.lock) {
+        IOLockLock(c.lock);
+        if(c.map && c.map->getVirtualAddress() && c.map->getLength()==0x1000000 &&
+           c.engineEnabled && !c.bridge.state.suspended) {
+            auto base=reinterpret_cast<volatile uint8_t *>(c.map->getVirtualAddress());
+            const auto wells=*reinterpret_cast<volatile uint32_t *>(base+0x45404);
+            if(Display13FBIRQ::powered(wells,0)) {
+                copy[12]=*reinterpret_cast<volatile uint32_t *>(base+0x43208);
+                copy[13]=*reinterpret_cast<volatile uint32_t *>(base+0x42080);
+                copy[14]=*reinterpret_cast<volatile uint32_t *>(base+0x42084);
+                copy[15]=*reinterpret_cast<volatile uint32_t *>(base+0x7019C);
+            }
+        }
+        IOLockUnlock(c.lock);
+    }
+    auto data=OSData::withBytes(copy,sizeof(copy));if(!data)return false;
+    const bool ok=data->serialize(serializer);data->release();return ok;
+}
+static bool dsiDCSBacklightSerialize(void *,void *,OSSerialize *serializer) {
+    uint32_t copy[16] {};
+    for(unsigned i=0;i<16;++i)copy[i]=__atomic_load_n(&wexDSIDCSDiag[i],__ATOMIC_ACQUIRE);
+    auto data=OSData::withBytes(copy,sizeof(copy));if(!data)return false;
+    const bool ok=data->serialize(serializer);data->release();return ok;
+}
+#endif
+
 static void dsiPublishIRQLive() {
     auto property=OSSerializer::forTarget(nullptr,dsiIRQLiveSerialize);
     if(property) {
         IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIIRQLive",property);
         property->release();
     }
+    auto mmio=OSSerializer::forTarget(nullptr,dsiLiveMMIOSerialize);
+    if(mmio) {
+        IORegistryEntry::getRegistryRoot()->setProperty("WEXDSILiveMMIO",mmio);
+        mmio->release();
+    }
+#ifdef KERNEL
+    auto pat=OSSerializer::forTarget(nullptr,dsiPAT5Serialize);
+    if(pat) {
+        IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIPAT5",pat);
+        pat->release();
+    }
+    auto flip=OSSerializer::forTarget(nullptr,dsiFlipDiagSerialize);
+    if(flip) {
+        IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIFlipDiag",flip);
+        flip->release();
+    }
+    auto dcs=OSSerializer::forTarget(nullptr,dsiDCSBacklightSerialize);
+    if(dcs) {
+        IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIDCSBacklight",dcs);
+        dcs->release();
+    }
+#endif
 }
 }

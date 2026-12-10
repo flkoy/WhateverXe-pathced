@@ -2636,6 +2636,123 @@ static void adlnCaptureKernelWaitReturn(uint8_t *owner) {
 // These registers require GT wake, so observe only a native acquired GT client.
 struct TGLFaultRecord { uint64_t q[24];uint32_t ready; };
 static TGLFaultRecord tglFault[5];
+// Gen12 PAT/MOCS display-coherency configuration + flip/FBC/DCS backlight counters.
+static uint32_t wexDSIPatRecord[24] {1};
+static uint32_t wexDSIFlipDiag[16] {1};
+static uint32_t wexDSIDCSDiag[16] {1};
+#ifdef KERNEL
+static uint32_t wexDSIDCSHwLock {0};
+static uint32_t wexDSIDCSLastSent {UINT32_MAX};
+static uint32_t wexDSIDCSUserLevel12 {0x0800U};
+static bool dsiSendDualLinkDCS51(volatile uint8_t *base, uint32_t level12, int maxWaitLoops = 1250) {
+ if(!base || level12>0x0FFFU)return false;
+ // Verify Pipe A power well and both DSI0/DSI1 transcoders are live before touching TX FIFO.
+ const auto wells=*reinterpret_cast<volatile uint32_t *>(base+0x45404);
+ const auto conf0=*reinterpret_cast<volatile uint32_t *>(base+0x7B008);
+ const auto conf1=*reinterpret_cast<volatile uint32_t *>(base+0x7B808);
+ if(!Display13FBIRQ::powered(wells,0) || (conf0&0xC0000000U)!=0xC0000000U || (conf1&0xC0000000U)!=0xC0000000U)return false;
+ bool locked=false;
+ for(int i=0;i<500;++i) {
+  uint32_t expected=0;
+  if(__atomic_compare_exchange_n(&wexDSIDCSHwLock,&expected,1U,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED)){locked=true;break;}
+  IODelay(20);
+ }
+ if(!locked)return false;
+ // Wait up to 25-40ms for both DSI0 & DSI1 HS transfers to go idle.
+ // Never inject LP DCS commands during an active dual-link HS frame transfer.
+ bool idle=false;uint32_t lastFrm=0;
+ for(int i=0;i<maxWaitLoops;++i) {
+  lastFrm=*reinterpret_cast<volatile uint32_t *>(base+0x6B034) |
+          *reinterpret_cast<volatile uint32_t *>(base+0x6B834);
+  if((lastFrm&0x80000001U)==0U){idle=true;break;}
+  IODelay(20);
+ }
+ __atomic_store_n(&wexDSIDCSDiag[11],lastFrm,__ATOMIC_RELAXED);
+ if(!idle) {
+  __atomic_fetch_add(&wexDSIDCSDiag[3],1U,__ATOMIC_RELAXED);
+  __atomic_store_n(&wexDSIDCSHwLock,0U,__ATOMIC_RELEASE);
+  return false;
+ }
+ bool creditsOk=false;uint32_t c0=0,c1=0;
+ for(int i=0;i<100;++i) {
+  c0=*reinterpret_cast<volatile uint32_t *>(base+0x6B0D0);
+  c1=*reinterpret_cast<volatile uint32_t *>(base+0x6B8D0);
+  // Display 12/13 DSI_CMD_TX_FREE (0x6B0D0/0x6B8D0): bits 7:0 = payload credits, bits 15:8 = header credits.
+  if(c0!=UINT32_MAX && c1!=UINT32_MAX &&
+     (c0&0xFFU)>=4U && ((c0>>8)&0x1FU)>=4U &&
+     (c1&0xFFU)>=4U && ((c1>>8)&0x1FU)>=4U){creditsOk=true;break;}
+  IODelay(20);
+ }
+ __atomic_store_n(&wexDSIDCSDiag[9],c0,__ATOMIC_RELAXED);
+ __atomic_store_n(&wexDSIDCSDiag[10],c1,__ATOMIC_RELAXED);
+ if(!creditsOk) {
+  __atomic_fetch_add(&wexDSIDCSDiag[4],1U,__ATOMIC_RELAXED);
+  __atomic_store_n(&wexDSIDCSHwLock,0U,__ATOMIC_RELEASE);
+  return false;
+ }
+ // MIPI DCS 0x51 12-bit Long Write (DT=0x39, WC=3, LP mode, PAYLOAD_PRESENT) to both DSI0 & DSI1.
+ const uint32_t pyld=0x51U | (((level12>>8)&0x0FU)<<8) | ((level12&0xFFU)<<16);
+ const uint32_t hdr=0xC0000339U;
+ *reinterpret_cast<volatile uint32_t *>(base+0x6B104)=pyld;
+ *reinterpret_cast<volatile uint32_t *>(base+0x6B100)=hdr;
+ *reinterpret_cast<volatile uint32_t *>(base+0x6B904)=pyld;
+ *reinterpret_cast<volatile uint32_t *>(base+0x6B900)=hdr;
+ asm volatile("mfence":::"memory");
+ IODelay(150);
+ __atomic_store_n(&wexDSIDCSLastSent,level12,__ATOMIC_RELEASE);
+ __atomic_store_n(&wexDSIDCSDiag[7],level12,__ATOMIC_RELAXED);
+ __atomic_fetch_add(&wexDSIDCSDiag[2],1U,__ATOMIC_RELAXED);
+ __atomic_store_n(&wexDSIDCSHwLock,0U,__ATOMIC_RELEASE);
+ return true;
+}
+#endif
+static void dsiConfigureCoherency(uint8_t *owner,unsigned client,bool dualDSI) {
+#ifdef KERNEL
+ if(!dualDSI || owner!=tglHost.owner || client>15 || (owner[0x1191]&0x10))return;
+ auto b=tglHostBase();if(!b)return;
+ const auto ack=*reinterpret_cast<volatile uint32_t *>(b+0x130044);
+ if(!(ack&(1U<<client)))return;
+ const auto pat0=*reinterpret_cast<volatile uint32_t *>(b+0x4800);
+ const auto pat1=*reinterpret_cast<volatile uint32_t *>(b+0x4804);
+ const auto mocs1=*reinterpret_cast<volatile uint32_t *>(b+0x4004);
+ if(pat0!=3U || pat1!=0U || mocs1!=0x50U)return;
+ // Gen12 PAT0..7: keep PAT0=WB(3) for private GPU buffers and PAT1=UC(0);
+ // configure PAT2..7 to WT(2)/UC(0) so displayable scanout writes reach DRAM.
+ static constexpr uint32_t desiredPAT[8] {3U,0U,2U,0U,2U,2U,2U,0U};
+ for(unsigned i=2;i<8;++i) {
+  auto reg=reinterpret_cast<volatile uint32_t *>(b+0x4800+4*i);
+  if(*reg!=desiredPAT[i]) {
+   *reg=desiredPAT[i];
+   __atomic_fetch_add(&wexDSIPatRecord[1],1U,__ATOMIC_RELAXED);
+  }
+ }
+ // Route MOCS2..7 through PTE PAT (0x50 = LE_0_PAGETABLE, matching MOCS1)
+ // instead of hardcoded LE_3_WB so PAT0 stays WB while scanout PATs stay WT/UC.
+ for(unsigned i=2;i<8;++i) {
+  auto reg=reinterpret_cast<volatile uint32_t *>(b+0x4000+4*i);
+  const auto cur=*reg;
+  if((cur&3U)==3U) {
+   *reg=0x50U;
+   __atomic_fetch_add(&wexDSIPatRecord[2],1U,__ATOMIC_RELAXED);
+  }
+ }
+ uint32_t upperWB=0;
+ for(unsigned i=8;i<64;++i) {
+  const auto v=*reinterpret_cast<volatile uint32_t *>(b+0x4000+4*i);
+  if(v!=UINT32_MAX && (v&3U)==3U)++upperWB;
+  if(i>=8 && i<=10)__atomic_store_n(&wexDSIPatRecord[21+(i-8)],v,__ATOMIC_RELAXED);
+ }
+ __atomic_store_n(&wexDSIPatRecord[3],upperWB,__ATOMIC_RELAXED);
+ for(unsigned i=0;i<8;++i) {
+  __atomic_store_n(&wexDSIPatRecord[4+i],*reinterpret_cast<volatile uint32_t *>(b+0x4800+4*i),__ATOMIC_RELAXED);
+  __atomic_store_n(&wexDSIPatRecord[12+i],*reinterpret_cast<volatile uint32_t *>(b+0x4000+4*i),__ATOMIC_RELAXED);
+ }
+ __atomic_store_n(&wexDSIPatRecord[20],2U,__ATOMIC_RELEASE);
+#else
+ (void)owner;(void)client;(void)dualDSI;
+#endif
+}
+
 static void tglFaultSample(unsigned slot,uint8_t *owner,unsigned client) {
  if(slot>=arrsize(tglFault) || owner!=tglHost.owner || client>15 || (owner[0x1191]&0x10))return;
  auto b=tglHostBase();if(!b)return;
@@ -4228,8 +4345,16 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
         mirrorFailed=!mirrorPrepared;
         AlderLakeN::readDisplay(io,barReady,result);
     }
-    if(displayRequested && board.dsi)
+    if(displayRequested && board.dsi) {
         XELP::DSI::captureBoot(io,result,dsiProfile,xelpMemory,barReady && reservationReady && !mirrorFailed,dsiBoot,mirrorPrepared);
+        if(dsiBoot.usable() && dsiProfile.dualLink && dsiProfile.commandMode)
+            XELP::DSI::syncDualLinkMode(dsiProfile,dsiBoot.source);
+        IOLog("WEX-DSI bootstrap boot=%u src=%u dual=%u dsc=%u afe=%u ht=%x effHt=%x vt=%x cmd=%x mode=%ux%u@%ukHz\n",
+            static_cast<unsigned>(dsiBoot.status),static_cast<unsigned>(dsiBoot.source.status),
+            dsiBoot.source.dualLink(),dsiBoot.source.dscCompressed(),dsiBoot.source.afeKHz,
+            dsiBoot.source.htotal,dsiBoot.source.effectiveHtotal(),dsiBoot.source.vtotal,
+            dsiBoot.source.command,dsiProfile.mode.width,dsiProfile.mode.height,dsiProfile.mode.clockKHz);
+    }
 	bool bootstrapReady=!board.dsi || dsiBoot.usable();
 	if(!board.dsi && displayRequested && linearTest && (result.activePipes&(result.activePipes-1))) {
 		auto parked=Display13Boot::normalize(io,result,barReady && Display13FBTopology::multiOutputWiring(board) && xelpMemoryMatches(pci),board,xelpMemory,snapshot->normalize);
@@ -4414,6 +4539,8 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
         pci->setProperty("WEXDisplay13BootReady",display13BootReady);
         pci->setProperty("N97NativePreflight",adlnNativeReady);
         pci->setProperty("N97NativeReservedGGTT",prefix);
+        if(board.dsi)IOLog("WEX-DSI preflight prefix=%u bootSt=%u pages=%u memReady=%u bootReady=%u nativeReady=%u\n",
+            prefix,static_cast<unsigned>(dsiBoot.status),dsiBoot.verifiedPages,memoryReady,display13BootReady,adlnNativeReady);
     }
 	if (gtTest && checkKernelArgument("-wex-adln-gpu")) {
 		AlderLakeN::GPUResult gpu;
@@ -8560,6 +8687,30 @@ void XE::wrapDisplay13GMBusWrite(void *access,uint64_t reg,uint32_t value) {
             arbitrationRecorded=trace;break;
         }
     }
+#ifdef KERNEL
+    if(callbackXE->adlnOutputWiring.dsi && callbackXE->dsiProfile.dualLink && access==display.access &&
+       display.engineEnabled && display.map && display.map->getVirtualAddress() && display.map->getLength()==0x1000000) {
+        if(reg==0x43208) {
+            __atomic_fetch_add(&wexDSIFlipDiag[7],1U,__ATOMIC_RELAXED);
+            __atomic_store_n(&wexDSIFlipDiag[8],value,__ATOMIC_RELAXED);
+            value&=~0x80000000U;
+        } else if(reg==0x7019C) {
+            auto base=reinterpret_cast<volatile uint8_t *>(display.map->getVirtualAddress());
+            const auto live=*reinterpret_cast<volatile uint32_t *>(base+0x701AC);
+            const auto frm=*reinterpret_cast<volatile uint32_t *>(base+0x6B034);
+            const auto fbc=*reinterpret_cast<volatile uint32_t *>(base+0x43208);
+            __atomic_fetch_add(&wexDSIFlipDiag[1],1U,__ATOMIC_RELAXED);
+            if(value==live)__atomic_fetch_add(&wexDSIFlipDiag[2],1U,__ATOMIC_RELAXED);
+            else __atomic_fetch_add(&wexDSIFlipDiag[3],1U,__ATOMIC_RELAXED);
+            if(frm&1U)__atomic_fetch_add(&wexDSIFlipDiag[4],1U,__ATOMIC_RELAXED);
+            __atomic_store_n(&wexDSIFlipDiag[5],fbc,__ATOMIC_RELAXED);
+            if(fbc&0x80000000U) {
+                *reinterpret_cast<volatile uint32_t *>(base+0x43208)=fbc&~0x80000000U;
+                __atomic_fetch_add(&wexDSIFlipDiag[9],1U,__ATOMIC_RELAXED);
+            }
+        }
+    }
+#endif
     FunctionCast(wrapDisplay13GMBusWrite,callbackXE->orgDisplay13GMBusWrite)(access,reg,value);
     if(arbitrationRecorded) {
         const auto pipe=static_cast<unsigned>(arbitration[1]);Display13FBDBUFIO io {display.map};
@@ -8822,6 +8973,11 @@ bool XE::wrapDisplay13FramebufferStart(IOService *that,IOService *provider) {
         uint64_t record[] {1,ready,s->display13DSIModeHooksReady,s->dsiNativeWriterHooksReady,
             s->dsiBootProbeReady,s->dsiCacheHooksReady,disposal};
         IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIStartupHooks",record,sizeof(record));
+#ifdef KERNEL
+        IOLog("WEX-DSI fbStart hooks=%u mode=%u writer=%u probe=%u cache=%u disp=%u\n",
+            ready,s->display13DSIModeHooksReady,s->dsiNativeWriterHooksReady,
+            s->dsiBootProbeReady,s->dsiCacheHooksReady,disposal);
+#endif
         if(!ready)return false;
     }
  const auto contract=XELP::DisplayContract::display13(s->display13Available());
@@ -8850,8 +9006,25 @@ bool XE::wrapDisplay13FramebufferStart(IOService *that,IOService *provider) {
 	auto mode=OSNumber::withNumber(0ULL,32);
 	auto yTiling=OSNumber::withNumber(1ULL,32);
 	uint32_t enabled=1;
-	const bool featuresSelected=provider->getWorkLoop() && features && mode && yTiling &&
-		features->setObject("ThreadingMode",mode) && features->setObject("YTiling",yTiling) &&
+	bool featuresSelected=provider->getWorkLoop() && features && mode && yTiling &&
+		features->setObject("ThreadingMode",mode) && features->setObject("YTiling",yTiling);
+#ifdef KERNEL
+	if(featuresSelected && board.dsi && s->dsiProfile.dualLink && s->dsiProfile.commandMode) {
+		// Dual-link command-mode VESA-DSC bursts faster than nominal 60Hz pixel rate
+		// and does not support async flips or UEFI-disabled IPC throttling. Keep WM0+SAGV
+		// active, disable higher C-state WM levels, IPC, ASFU, and 30s DBUF shrink.
+		auto zero=OSNumber::withNumber(0ULL,32);
+		auto one=OSNumber::withNumber(1ULL,32);
+		featuresSelected=zero && one &&
+			features->setObject("IPCEnable",zero) &&
+			features->setObject("DisableHigherWMLevels",one) &&
+			features->setObject("ASFU",zero) &&
+			features->setObject("OptimizeForTTNFAftersec",zero);
+		OSSafeReleaseNULL(one);OSSafeReleaseNULL(zero);
+		IOLog("WEX-DSI dual-link cmd FeatureControl applied ok=%u\n",featuresSelected);
+	}
+#endif
+	featuresSelected=featuresSelected &&
 		that->setProperty("FeatureControl",features) &&
 		(provider->getProperty("AAPL,GfxYTile") || provider->setProperty("AAPL,GfxYTile",&enabled,sizeof(enabled)));
 	OSSafeReleaseNULL(yTiling);OSSafeReleaseNULL(mode);OSSafeReleaseNULL(features);
@@ -8884,6 +9057,11 @@ bool XE::wrapDisplay13FramebufferStart(IOService *that,IOService *provider) {
   }
  }
 	IORegistryEntry::getRegistryRoot()->setProperty("N97FramebufferStartAccepted",accepted);
+    if(board.dsi)IOLog("WEX-DSI fbStart accepted=%u started=%u irq=%u begun=%u adopted=%u pFlt=%u cFlt=%u mFlt=%u eng=%u dFlt=%u wFlt=%u lat=%u\n",
+        accepted,started,irqEnabled,display13FBPower.bridge.begun,display13FBPower.bridge.bootAdopted,
+        display13FBPower.bridge.state.faulted,display13FBPower.clockFaulted,display13FBPower.memoryFaulted,
+        display13FBPower.engineEnabled,display13FBPower.dbuf.faulted,display13FBPower.watermarkFaulted,
+        static_cast<unsigned>(display13FBPower.latency.status));
 	return accepted;
 }
 
@@ -9963,7 +10141,14 @@ void XE::adlnWMSetup(OSObject *plane,OSObject *path,bool cursor) {
 			// path frequency and downscale behavior rather than assuming FHD Hz.
 			auto adjust=reinterpret_cast<uint64_t (*)(void *,void *,void *,bool,void *)>(callbackXE->adlnAdjustPixelClock);
 			const auto pixel=adjust(c.controller,fb,path,cursor,nullptr);
-			p=Display13WM::plan(width,htotal,pixel,range.end-range.start,c.latency,(ipc&8) || Display13FBMemory::field<uint8_t>(c.controller,0x1B4C),yTiled,cursor ? width : ((Display13FBMemory::field<uint32_t>(plane,0x11C)>>16)&0x1FFF)+1);
+#ifdef KERNEL
+			const auto wmLatency=(pipe==0 && c.transcoders.dsi(0) && c.transcoders.dsiDualLink && c.bootDSI.command &&
+				c.bootDSI.afeKHz>callbackXE->dsiProfile.mode.clockKHz) ?
+				Display13WM::scaleLatency(c.latency,c.bootDSI.afeKHz,callbackXE->dsiProfile.mode.clockKHz) : c.latency;
+#else
+			const auto &wmLatency=c.latency;
+#endif
+			p=Display13WM::plan(width,htotal,pixel,range.end-range.start,wmLatency,(ipc&8) || Display13FBMemory::field<uint8_t>(c.controller,0x1B4C),yTiled,cursor ? width : ((Display13FBMemory::field<uint32_t>(plane,0x11C)>>16)&0x1FFF)+1);
 			if(p.status==Display13WM::Status::Complete) {
 				auto object=reinterpret_cast<uint8_t *>(plane);
 				if(cursor) {
@@ -17304,6 +17489,7 @@ void XE::wrapAlderLakeNExecutionWake(void *owner,bool enable,unsigned domains,un
  FunctionCast(wrapAlderLakeNExecutionWake,callbackXE->orgAlderLakeNExecutionWake)(owner,enable,domains,client);
  if(!callbackXE->adlnDetected || !enable || owner!=tglHost.owner)return;
  if(domains&4) {
+  dsiConfigureCoherency(static_cast<uint8_t *>(owner),client,callbackXE->adlnOutputWiring.dsi && callbackXE->dsiProfile.dualLink);
   if(!__atomic_load_n(&tglExecutionStart,__ATOMIC_ACQUIRE))tglFaultSample(0,static_cast<uint8_t *>(owner),client);
   else if(__atomic_load_n(&tglExecutionSubmitted,__ATOMIC_ACQUIRE)) {
    uint64_t now;tglHostClock(&now);const auto start=__atomic_load_n(&tglExecutionStart,__ATOMIC_ACQUIRE);
@@ -20307,7 +20493,8 @@ bool XE::comboBeginClock(void *controller,void *port,bool enable,bool &keepPLL,v
         const bool retained=io.parked ? XELP::DSI::Restart::retainedStopped(
             io,source,t.allocation,owner,s->dsiRuntimePower.host) :
             (XELP::DSI::sourceUnchanged(io,source) &&
-             t.allocation.retain(source.identity.phy,source.identity.pll,owner,snapshot));
+             (source.dualLink() ? t.allocation.retainDual(0,1,source.identity.pll,owner,snapshot) :
+              t.allocation.retain(source.identity.phy,source.identity.pll,owner,snapshot)));
         if(source.identity.pipe!=display13FBPower.transcoders.dsi0Pipe ||
            !retained) {
             comboClockPower(power,false);IORecursiveLockUnlock(t.lock);return false;

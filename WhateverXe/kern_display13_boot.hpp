@@ -355,12 +355,13 @@ template<class IO> Result normalizeDSIMirror(IO &io,const AlderLakeN::DisplayRea
         if(!io.readable(reg))return false;v=io.read(reg);return true;
     },refs[ref]);
     if(link.identity.pipe!=0 || !link.matches(profile) || !XELP::DSI::sourceUnchanged(io,link) ||
-       !io.readable(0x7B808) || (io.read(0x7B808)&0xC0000000U))return r;
+       !io.readable(0x7B808) || (io.read(0x7B808)&0xC0000000U)!=(link.dualLink()?0xC0000000U:0U))return r;
     r.stage=11;
     const auto control=get(0x70180),surface=get(0x7019C);
     const auto g=XELPGeometry::linear(control,get(0x70188),get(0x70190),get(0x7018C),get(0x701A4));
-    const auto width=(link.htotal&65535)+1,height=(link.vtotal&65535)+1;
-    if(!AlderLakeN::bootGeometry(boot,0,g,link.htotal,link.vtotal) ||
+    const auto effHtotal=link.effectiveHtotal();
+    const auto width=(effHtotal&65535)+1,height=(link.vtotal&65535)+1;
+    if(!AlderLakeN::bootGeometry(boot,0,g,effHtotal,link.vtotal) ||
        get(0x6001C)!=((g.width-1)<<16|(g.height-1)) || !memory.range(surface,g.bytes,true) ||
        surface!=get(0x701AC) || (get(0x60400)&(1U<<31)) || (get(0x70008)&0xC0000000U))return r;
     uint32_t scaler=0;
@@ -370,7 +371,9 @@ template<class IO> Result normalizeDSIMirror(IO &io,const AlderLakeN::DisplayRea
     }
     // Reject other consumers on any powered pipe before touching any of them.
     for(unsigned p=0;p<3;++p)if(boot.poweredPipes&(1U<<p)) {
-        if((get(0x78000+0x200*p)&0xF0300000U) || (get(0x78004+0x200*p)&0x80008000U))return r;
+        const uint32_t exp1=(link.dualLink() && !p)?(link.dss1&0xF0300000U):0U;
+        const uint32_t exp2=(link.dualLink() && !p)?(link.dss2&0x80008000U):0U;
+        if((get(0x78000+0x200*p)&0xF0300000U)!=exp1 || (get(0x78004+0x200*p)&0x80008000U)!=exp2)return r;
     }
     if(!io.readable(0x800000+8*(memory.bytes/4096)-1))return r;
     for(unsigned i=0;i<memory.bytes/4096;++i)

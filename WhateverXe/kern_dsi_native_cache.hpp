@@ -31,13 +31,14 @@ template<class IO> bool read(IO &io,const Boot &boot,const XELPMemory::Layout &m
         if(scaler && (!word(scaler,v.scaler[0]) || !word(scaler-0x10,v.scaler[1]) || !word(scaler-0xC,v.scaler[2])))return false;
         return v.timing[0]==boot.source.htotal && v.timing[2]==boot.source.hsync &&
             v.timing[3]==boot.source.vtotal && v.timing[4]==v.timing[3] && v.timing[5]==boot.source.vsync &&
-            v.source==((boot.source.htotal&65535)<<16 | (boot.source.vtotal&65535)) &&
+            v.source==((boot.source.effectiveHtotal()&65535)<<16 | (boot.source.vtotal&65535)) &&
             v.conf==boot.source.conf && !(v.cursor&63) &&
             v.plane[0]==0 && v.plane[1]==boot.control && v.plane[3]==boot.size &&
             v.plane[4]==boot.stride && v.plane[5]==boot.surface && !(v.scaler[0]&0x80000000U) &&
             bootUnchanged(io,boot,memory);
     };
     View a,b;if(!capture(a) || !capture(b) || memcmp(&a,&b,sizeof(a)))return false;
+    if(boot.source.dualLink())a.timing[0]=boot.source.effectiveHtotal();
     out=a;return true;
 }
 // Once native backing is public, plane surfaces and cursor/color caches
@@ -58,10 +59,11 @@ template<class IO> bool readActive(IO &io,const Boot &boot,uint32_t scaler,View 
         if(scaler && (!word(scaler,v.scaler[0]) || !word(scaler-0x10,v.scaler[1]) || !word(scaler-0xC,v.scaler[2])))return false;
         return v.timing[0]==boot.source.htotal && v.timing[2]==boot.source.hsync &&
             v.timing[3]==boot.source.vtotal && v.timing[4]==v.timing[3] && v.timing[5]==boot.source.vsync &&
-            v.source==((boot.source.htotal&65535)<<16 | (boot.source.vtotal&65535)) &&
+            v.source==((boot.source.effectiveHtotal()&65535)<<16 | (boot.source.vtotal&65535)) &&
             v.conf==boot.source.conf && sourceUnchanged(io,boot.source);
     };
     View a,b;if(!capture(a) || !capture(b) || memcmp(&a,&b,sizeof(a)))return false;
+    if(boot.source.dualLink())a.timing[0]=boot.source.effectiveHtotal();
     out=a;return true;
 }
 // Class sizes and actual path/plane/scaler associations are checked by the

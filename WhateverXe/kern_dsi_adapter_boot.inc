@@ -9,6 +9,12 @@ bool XE::prepareDSIFirmware(IOService *provider) {
     auto copy=OSData::withBytes(source->getBytesNoCopy(),source->getLength());
     if(!copy)return false;
     auto parsed=XELP::DSI::parseProfile({static_cast<const uint8_t *>(copy->getBytesNoCopy()),copy->getLength()},true);
+#ifdef KERNEL
+    IOLog("WEX-DSI firmware status=%u ver=%u cmd=%u dual=%u dcsBL=%u %ux%u@%ukHz seq=%u\n",
+        static_cast<unsigned>(parsed.status),parsed.version,parsed.commandMode,parsed.dualLink,
+        parsed.dcsBacklight,parsed.mode.width,parsed.mode.height,parsed.mode.clockKHz,
+        static_cast<unsigned>(parsed.sequences.status));
+#endif
     if(!parsed.valid()){copy->release();return false;}
     // Explicit override for the captured MiniBook X panel tables. Hash the
     // declared VBT supplied by the provider, without Linux debugfs padding.
@@ -115,6 +121,9 @@ bool XE::updateDSIBootCache(IOService *controller,IOService *fb,OSObject *path) 
             XELP::DSI::NativeCache::read(io,dsiBoot,xelpMemory,scale,view));
         if(ready)XELP::DSI::NativeCache::publish(view,path,plane,scaler);
     }
+#ifdef KERNEL
+    if(!ready)IOLog("WEX-DSI updateCache failed bound=%u\n",bound);
+#endif
     IOLockUnlock(c.lock);return ready;
 }
 
@@ -178,6 +187,10 @@ uint32_t XE::wrapDSIBootProbe(IOService *controller,bool *builtin,uint32_t *ddi)
         self->dsiBoot.complete() && c.bootDSI.sameSource(self->dsiBoot.source) &&
         c.bridge.outputHeld(io,0,0) && XELP::DSI::bootUnchanged(io,self->dsiBoot,xelpMemory);
     if(valid){if(builtin)*builtin=true;if(ddi)*ddi=0;}
+#ifdef KERNEL
+    static bool probedLogged=false;
+    if(!probedLogged){probedLogged=true;IOLog("WEX-DSI bootProbe valid=%u\n",valid);}
+#endif
     IOLockUnlock(c.lock);return valid?0U:0xFFFFU;
 }
 
@@ -265,6 +278,9 @@ bool XE::adoptDSIBootPath(IOService *fb,OSObject *path) {
         adlnFault(c.memoryFaulted,__LINE__);
     }
     IOLockUnlock(c.lock);
+#ifdef KERNEL
+    IOLog("WEX-DSI adoptBootPath before=%u ready=%u\n",before,ready);
+#endif
     if(!ready && dsiModeTarget(fb))fb->setProperty("WEXDSIFixedModeReady",false);
     return ready;
 }
@@ -298,13 +314,15 @@ bool XE::bindDSIResources(IOService *controller) {
         const auto saved=IOSimpleLockLockDisableInterrupt(irqLock);
         if(!irq.controller && !irq.handlers && !irq.softwareHandlers && !irq.quiescing &&
            !irq.admittedPipes && irq.state.transcoders.dsi0Pipe==UINT32_MAX && !irq.state.begun && !irq.state.enabled && !irq.state.faulted &&
-           clock.allocation.retain(0,dsiBoot.source.identity.pll,reinterpret_cast<uintptr_t>(controller),snapshot)) {
+           (dsiBoot.source.dualLink() ?
+            clock.allocation.retainDual(0,1,dsiBoot.source.identity.pll,reinterpret_cast<uintptr_t>(controller),snapshot) :
+            clock.allocation.retain(0,dsiBoot.source.identity.pll,reinterpret_cast<uintptr_t>(controller),snapshot))) {
             // Native X/Y tiled scanout and every external output use GGTT.
             // The live DSI GOP is linear, so this shared mode can be prepared
             // without disabling its plane. Retain PLL/power on any failure.
             if(XELP::DSI::prepareGGTT(io,dsiBoot,xelpMemory,dsiGGTT)) {
                 c.clippedDSIBootSize=dsiBoot.clipped ? dsiBoot.size : 0;
-                c.bootDSI=dsiBoot.source;c.transcoders.dsi0Pipe=0;
+                c.bootDSI=dsiBoot.source;c.transcoders.dsi0Pipe=0;c.transcoders.dsiDualLink=dsiBoot.source.dualLink();
                 irq.state.transcoders=c.transcoders;irq.base=c.map->getVirtualAddress();irq.lock=irqLock;
                 __atomic_store_n(&irq.admittedPipes,1U,__ATOMIC_RELEASE);
                 __atomic_store_n(&irq.controller,controller,__ATOMIC_RELEASE);
@@ -315,16 +333,18 @@ bool XE::bindDSIResources(IOService *controller) {
     }
     // External hotplug may request a different CDCLK divider. Prepare it
     // before native display users start; this is not an opt-in host trial.
+    // Dual-link Command-Mode DSC panels retain their live firmware link and
+    // use Display 13's same-divider CDCLK crawl instead of host restart.
     bool prepareExternalClock=false;
-    if(ready && !dsiPanelOnly && Display13FBTopology::multiOutputWiring(adlnOutputWiring)) {
+    if(ready && !dsiPanelOnly && !dsiBoot.source.dualLink() && Display13FBTopology::multiOutputWiring(adlnOutputWiring)) {
         const auto current=Display13Clock::read(io,display13ClockVariant());
         ready=current.status==Display13Clock::Status::Complete;
         prepareExternalClock=ready && current.nativeHz()!=current.nativeMaxHz();
     }
     IOLockUnlock(c.lock);IORecursiveLockUnlock(clock.lock);
     if(ready)dsiPublishIRQLive();
-    if(ready && dsiCommandTest)ready=probeDSICommands(controller);
-    if(ready && (dsiPanelTest || prepareExternalClock || dsi60HzClockKHz))ready=probeDSIPanel(controller,prepareExternalClock);
+    if(ready && !dsiBoot.source.dualLink() && dsiCommandTest)ready=probeDSICommands(controller);
+    if(ready && !dsiBoot.source.dualLink() && (dsiPanelTest || prepareExternalClock || dsi60HzClockKHz))ready=probeDSIPanel(controller,prepareExternalClock);
     if(ready) {
         IOLockLock(c.lock);
         using Light=XELP::DSI::Backlight;
@@ -334,5 +354,10 @@ bool XE::bindDSIResources(IOService *controller) {
         }
         IOLockUnlock(c.lock);publishDSIBacklight();
     }
+#ifdef KERNEL
+    IOLog("WEX-DSI bindResources owned=%u ready=%u dual=%u pll=%u ggtt=%u blInit=%u blDCS=%u\n",
+        owned,ready,dsiBoot.source.dualLink(),dsiBoot.source.identity.pll,
+        static_cast<unsigned>(dsiGGTT.status),dsiBacklight.initialized,dsiBacklight.dcsMode);
+#endif
     return ready;
 }

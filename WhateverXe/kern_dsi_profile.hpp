@@ -33,6 +33,8 @@ struct Profile {
     uint32_t ppsUs[5] {},pwmHz {};
     uint16_t brightness {},minimum {};
     uint8_t precision {},controller {}; bool activeLowPWM {};
+    uint32_t linkClockKHz {};
+    bool commandMode {},dualLink {},dcsBacklight {};
     Sequences sequences;
     bool valid() const {return status==ProfileStatus::Valid;}
 };
@@ -101,11 +103,19 @@ inline Profile parseProfile(Span input,bool allowFinalEndQuirk=false) {
     if(options.size<1 || options.data[0]>=6 || config.size<792)return failure;
     r.panel=options.data[0];const auto c=config.data+122*r.panel;
     const auto general=sequenceU32(c+2);const auto port=profileU16(c+6);
-    // Bridge, command mode, dual link, reversal and alternate DCS
-    // destinations are deliberately outside the first implementation.
-    if((general&4) || ((general>>3)&3)!=2 || (general&32) ||
-       ((general>>6)&3)!=2 || ((general>>10)&15)!=4 ||
-       (port&0xFFF3) || (profileU16(c+24)&7) || c[23]!=0)return failure;
+    const bool isCommand=(general&32)!=0;
+    const bool isDualLink=(port&3)==1;
+    // Bridge, lane reversal and alternate pixel formats remain excluded.
+    // Admit either single-link Video Mode (sync events, DSI A) or dual-link
+    // front-back Command Mode (DSI A+B, 4 lanes/link, RGB888/DSC).
+    if((general&4) || ((general>>3)&3)!=2 || ((general>>10)&15)!=4 ||
+       (profileU16(c+24)&7) || c[23]!=0)return failure;
+    if(isCommand || isDualLink) {
+        if(!isCommand || !isDualLink || (port&0xF7F0U))return failure;
+    } else {
+        if(((general>>6)&3)!=2 || (port&0xFFF3U))return failure;
+    }
+    r.commandMode=isCommand;r.dualLink=isDualLink;
     // VBT rotation describes panel mounting, not the DSI wire protocol.
     // Keep the metadata without synthesizing or restricting OS transforms.
     r.orientationQuarterTurns=(general>>14)&3;
@@ -128,18 +138,25 @@ inline Profile parseProfile(Span input,bool allowFinalEndQuirk=false) {
     m.widthMM=profileU16(t+20);m.heightMM=profileU16(t+22);
     m.hsyncPositive=t[24]&0x80;m.vsyncPositive=t[24]&0x40;
     if(!m.valid())return failure;
+    r.linkClockKHz=m.clockKHz;
     failure.status=ProfileStatus::Backlight;
     if(backlight.size<273 || backlight.data[0]!=6)return failure;
     const auto bl=backlight.data+1+6*r.panel;
-    if((bl[0]&3)!=2 || backlight.data[113+r.panel]!=2)return failure;
+    const auto blType=backlight.data[113+r.panel];
     r.activeLowPWM=bl[0]&4;r.pwmHz=profileU16(bl+1);r.controller=0;
     r.brightness=profileU16(backlight.data+129+4*r.panel);
     r.minimum=profileU16(backlight.data+193+4*r.panel);r.precision=backlight.data[257+r.panel];
-    if(!r.pwmHz || r.precision!=8 || r.brightness>255 || r.minimum>r.brightness)return failure;
+    if(blType==2) {
+        if((bl[0]&3)!=2 || !r.pwmHz || r.precision!=8 || r.brightness>255 || r.minimum>r.brightness)return failure;
+    } else if(blType==3 && r.commandMode && r.dualLink) {
+        if((r.precision!=8 && r.precision!=12 && r.precision!=16) ||
+           r.brightness>((1U<<r.precision)-1U) || r.minimum>r.brightness)return failure;
+        r.dcsBacklight=true;
+    } else return failure;
     failure.status=ProfileStatus::Sequence;
     // An absent block specifies no panel commands; a present malformed block
     // must not be treated as absence. Host/PLL/PPS sequencing still executes.
-    if(seq.data)r.sequences=parseSequences(seq,r.panel);
+    if(seq.data)r.sequences=parseSequences(seq,r.panel,r.dualLink);
     else r.sequences.status=SequenceStatus::Valid;
     if(!r.sequences.valid())return failure;
     r.status=ProfileStatus::Valid;return r;

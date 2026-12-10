@@ -8,6 +8,7 @@
 namespace Display13Transcoder {
 struct Bindings {
     uint32_t dsi0Pipe {UINT32_MAX};
+    bool dsiDualLink {};
     bool valid() const {return dsi0Pipe==UINT32_MAX || dsi0Pipe<3;}
     bool dsi(unsigned pipe) const {return pipe<3 && pipe==dsi0Pipe;}
     uint32_t control(unsigned pipe) const {return dsi(pipe)?0x7B008U:0x70008U+0x1000*pipe;}
@@ -28,6 +29,10 @@ template<class IO> uint32_t control(IO &io,unsigned pipe,const Bindings &binding
     const uint32_t inputs[]={0,5,6};
     if(conf==UINT32_MAX || function==UINT32_MAX || ((function>>12)&7)!=inputs[pipe] ||
        ((conf&0xC0000000U) && !(function&0x80000000U)))return UINT32_MAX;
+    if(bindings.dsiDualLink) {
+        const auto conf1=io.read(0x7B808);
+        if(conf1==UINT32_MAX || (conf1&0xC0000000U)!=(conf&0xC0000000U))return UINT32_MAX;
+    }
     return conf;
 }
 template<class IO> bool running(IO &io,unsigned pipe,const Bindings &bindings={}) {

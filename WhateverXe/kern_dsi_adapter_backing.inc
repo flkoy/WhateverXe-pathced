@@ -285,16 +285,25 @@ bool XE::switchDSINativeSurface() {
     }
     receipt[2]=irqReady;
     Surface::Result result;
+    uint32_t bootWM[16] {};
     if(irqReady && dsiBoot.complete() && c.bootDSI.sameSource(dsiBoot.source) &&
        c.bridge.outputHeld(io,0,0) && c.latency.status==Display13WM::Status::Complete) {
+        bootWM[0]=1;
+        bootWM[1]=io.read(0x45004);bootWM[2]=io.read(0x45270);bootWM[3]=io.read(0x70028);bootWM[4]=io.read(0x46000);
+        for(unsigned i=0;i<6;++i)bootWM[5+i]=io.read(0x70240+4*i);
+        bootWM[11]=io.read(0x70258);bootWM[12]=io.read(0x7025C);bootWM[13]=io.read(0x70268);
+        bootWM[14]=io.read(0x7027C);bootWM[15]=io.read(0x70180);
         const auto ddb=Display13DBUF::hardwareRaw(c.dbuf,0,c.dbuf.pipe[0].primary);
         const auto cursorDDB=Display13DBUF::hardwareRaw(c.dbuf,0,c.dbuf.pipe[0].cursor);
         const auto range=Display13DBUF::decode(ddb);const auto ipc=io.read(0x45004);
+        const bool wm0Only=Display13FBMemory::field<uint8_t>(c.controller,0x1B0B)!=0;
+        const auto wmLatency=(c.bootDSI.dualLink() && c.bootDSI.command && c.bootDSI.afeKHz>dsiProfile.mode.clockKHz) ?
+            Display13WM::scaleLatency(c.latency,c.bootDSI.afeKHz,dsiProfile.mode.clockKHz) : c.latency;
         auto wm=Display13WM::plan(dsiProfile.mode.width,dsiProfile.mode.htotal(),uint64_t(dsiProfile.mode.clockKHz)*1000,
-            Display13DBUF::valid(range)?range.end-range.start:0,c.latency,
+            Display13DBUF::valid(range)?range.end-range.start:0,wmLatency,
             (ipc&8) || Display13FBMemory::field<uint8_t>(c.controller,0x1B4C),true,dsiProfile.mode.height);
         const auto hz=io.nativeClockHz();const auto pixel=uint64_t(dsiProfile.mode.clockKHz)*1000;
-        const Display13WM::Snapshot snapshot{&wm,nullptr,ddb,cursorDDB,static_cast<uint32_t>(o.proof.gpu),0,ipc,hz,false,false,
+        const Display13WM::Snapshot snapshot{&wm,nullptr,ddb,cursorDDB,static_cast<uint32_t>(o.proof.gpu),0,ipc,hz,wm0Only,false,
             Display13WM::pipeLineTime(dsiProfile.mode.htotal(),pixel),pixel,0,c.transcoders};
         Surface::Plane current{dsiBoot.control,io.read(0x701CC),dsiBoot.stride,dsiBoot.size,dsiBoot.surface,0,0};
         auto next=current;next.size=((uint32_t(dsiProfile.mode.height)-1)<<16)|(dsiProfile.mode.width-1);
@@ -322,6 +331,15 @@ bool XE::switchDSINativeSurface() {
     IOLockUnlock(c.lock);
     receipt[1]=2;
     IORegistryEntry::getRegistryRoot()->setProperty("WEXDSISurface",receipt,sizeof(receipt));
+#ifdef KERNEL
+    if(bootWM[0])IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIBootWM",bootWM,sizeof(bootWM));
+#endif
+#ifdef KERNEL
+    IOLog("WEX-DSI switchSurface status=%u wm=%u latch=%u check=%u writes=%u frames=%u..%u\n",
+        static_cast<unsigned>(result.status),static_cast<unsigned>(result.wm.status),
+        static_cast<unsigned>(result.latch.status),static_cast<unsigned>(result.latch.check),
+        result.writes,result.latch.frameBefore,result.latch.frameAfter);
+#endif
     return switched;
 }
 
@@ -390,6 +408,10 @@ bool XE::publishDSINativeBacking() {
     }
     receipt[8]=ready;receipt[9]=o.published;receipt[10]=o.proof.gpu;receipt[11]=o.proof.pitch;
     IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIPublicBacking",receipt,sizeof(receipt));
+#ifdef KERNEL
+    IOLog("WEX-DSI publicBacking ready=%u pub=%u gpu=%llx pitch=%llu\n",
+        ready,o.published,o.proof.gpu,o.proof.pitch);
+#endif
     return ready;
 }
 
@@ -459,6 +481,9 @@ bool XE::publishDSINativeMode(IOService *fb) {
     }
     receipt[8]=o.modeReady;
     receipt[1]=2;IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIPublicMode",receipt,sizeof(receipt));
+#ifdef KERNEL
+    IOLog("WEX-DSI publicMode ready=%u r2=%llu r3=%llu\n",o.modeReady,receipt[2],receipt[3]);
+#endif
     return o.modeReady;
 }
 
@@ -533,6 +558,11 @@ void XE::probeDSINativeBacking(IOService *fb) {
     receipt[14]=dsiPendingTarget(fb);receipt[15]=pending && !o.armed && !receipt[13];receipt[1]=3;
     if(!pending)dsiBackingAttempted=false;
     IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIBackingTrial",receipt,sizeof(receipt));
+#ifdef KERNEL
+    IOLog("WEX-DSI backingTrial stage=%u verified=%u pending=%u alloc=%u res=%x proof=%llu\n",
+        dsiBackingStage,verified,pending,pending?o.allocated:0U,pending?o.nativeResult:0U,
+        pending?static_cast<uint64_t>(o.proof.status):0ULL);
+#endif
 }
 
 // Only a never-armed pending surface may take this path. After SURF is armed,

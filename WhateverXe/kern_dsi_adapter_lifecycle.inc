@@ -75,6 +75,9 @@ int XE::beginDSIFramebufferWriter(IOService *fb) {
 
 uint32_t XE::wrapDSIFlipTransaction(IOService *fb,void *transaction,uint64_t options,void *params) {
     const int token=beginDSIFramebufferWriter(fb);if(token<0) {recordDSIClient(fb,13,options,kIOReturnNotReady);return kIOReturnNotReady;}
+#ifdef KERNEL
+    if(token==1 && callbackXE->dsiProfile.dualLink)__atomic_fetch_add(&wexDSIFlipDiag[6],1U,__ATOMIC_RELAXED);
+#endif
     const auto result=FunctionCast(wrapDSIFlipTransaction,callbackXE->orgDSITransaction[0])(fb,transaction,options,params);
     endDSINativeWriter(token);
     const uint64_t flags=params ? Display13FBMemory::field<uint32_t>(params,0x34) : 0;
@@ -125,7 +128,9 @@ uint32_t XE::wrapDSISetAttribute(IOService *fb,uint32_t attribute,uintptr_t valu
                 }
                 // IOGraphics sends spwr before restart or power-off. Park the adopted
                 // panel through its own power path while display resources are live.
-                if(attribute==kIOSystemPowerAttribute && callbackXE->dsiPowerTest && dsiModeTarget(fb) &&
+                if(attribute==kIOSystemPowerAttribute &&
+                   (callbackXE->dsiPowerTest || (callbackXE->dsiProfile.dualLink && callbackXE->dsiProfile.commandMode && callbackXE->dsiProfile.dcsBacklight)) &&
+                   dsiModeTarget(fb) &&
                    (value==kIOMessageSystemWillRestart || value==kIOMessageSystemWillPowerOff)) {
                     IORecursiveLockUnlock(scope.lock);scope.lock=nullptr;
                     return wrapDisplay13SetPowerState(fb,0);
@@ -201,6 +206,43 @@ uint32_t XE::setDSIBrightness(IOService *fb,uintptr_t value) {
         c.controller==adlnTopologyController && adlnWriterMappingBound();
     const bool deferred=owned && dsiPowerTest && dsiRuntimePower.sleeping && dsiStopAttempted &&
         dsiStop.complete() && dsiPanelStop.complete && dsiIRQParked && !dsiMemoryReleased && !dsiDDIReleased;
+#ifdef KERNEL
+    if(dsiBacklight.dcsMode && dsiProfile.dualLink && dsiProfile.commandMode) {
+        __atomic_fetch_add(&wexDSIDCSDiag[1],1U,__ATOMIC_RELAXED);
+        const uint32_t clamped=value>65535U?65535U:static_cast<uint32_t>(value);
+        const uint32_t level12=0x0040U+(clamped*(0x0FFFU-0x0040U))/65535U;
+        __atomic_store_n(&wexDSIDCSDiag[6],clamped,__ATOMIC_RELAXED);
+        if(clamped>0x0200U) {
+            __atomic_store_n(&wexDSIDCSUserLevel12,level12,__ATOMIC_RELEASE);
+            __atomic_store_n(&wexDSIDCSDiag[8],level12,__ATOMIC_RELAXED);
+        }
+        const bool dcsSleeping=dsiRuntimePower.sleeping;
+        const bool accepted=owned && !dsiStopAttempted && dsiBacklight.request(value);
+        bool complete=false;
+        IOMemoryMap *sendMap=nullptr;
+        if(accepted) {
+            dsiBacklight.applied=level12;
+            ++dsiBacklight.writes;
+            *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(c.controller)+0xE58)=dsiBacklight.requested;
+            complete=true;
+            if(!dcsSleeping && awake && c.engineEnabled && c.map && c.map->getVirtualAddress() &&
+               c.map->getLength()==0x1000000 && __atomic_load_n(&wexDSIFlipDiag[1],__ATOMIC_RELAXED)>=12U &&
+               level12!=__atomic_load_n(&wexDSIDCSLastSent,__ATOMIC_ACQUIRE)) {
+                sendMap=c.map;
+                sendMap->retain();
+            } else {
+                __atomic_fetch_add(&wexDSIDCSDiag[5],1U,__ATOMIC_RELAXED);
+            }
+        }
+        IOLockUnlock(c.lock);
+        if(sendMap) {
+            dsiSendDualLinkDCS51(reinterpret_cast<volatile uint8_t *>(sendMap->getVirtualAddress()),level12,1250);
+            sendMap->release();
+        }
+        publishDSIBacklight();
+        return complete?kIOReturnSuccess:kIOReturnNotReady;
+    }
+#endif
     struct IO:Display13FBBootIO {
         bool owned;IO(IOMemoryMap *m,bool o):Display13FBBootIO{m},owned(o){}
         bool ready(){return owned;}
