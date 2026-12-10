@@ -442,3 +442,16 @@ boundary. The existing Display13 PWM branch also makes no AUX calls and preserve
 the modeled sink. `profile_admission` and `framebuffer_common[_native]` separately
 protect Display12 backend selection and installation dispatch; their combination
 is not a full kernel startup replay.
+
+`dsi_dual_link` exercises Display 13 Dual-Link Command-Mode VESA-DSC MIPI DSI
+and 12-bit MIPI DCS `0x51` backlight contracts against the observed Alder Lake-U
+(`8086:46AA`, 2560x1600) register layout: `decodeReadout` / `sameSource` with
+`0x6B034` Bit 0 (`DSI_FRAME_IN_PROGRESS`) toggling and Bit 31 rejection,
+`syncDualLinkMode` timing alignment preserving `linkClockKHz`, `bootPeers`
+isolation between single-link and dual-link DSI1/Splitter/VDSC state,
+`Display13WM::scaleLatency` burst-rate watermark scaling,
+`XELPComboClock::ClockAllocation::retainDual`, `Backlight::capture` for 12-bit
+DCS profiles, and `XELP::DSI::DCSBacklight::sendDualLink` (payload/header
+encoding, HS busy-to-idle polling, bounded timeout safe aborts with zero TX
+writes, credit bitfield checks, and inactive link refusal). Physical panel
+response and display sleep/wake remain hardware-qualified separately.

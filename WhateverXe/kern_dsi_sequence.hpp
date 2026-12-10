@@ -25,7 +25,7 @@ inline bool longWrite(uint8_t type) {return type==0x29 || type==0x39;}
 inline uint32_t sequenceU32(const uint8_t *p) {
     return uint32_t(p[0]) | uint32_t(p[1])<<8 | uint32_t(p[2])<<16 | uint32_t(p[3])<<24;
 }
-inline SequenceStatus validateSequence(Span bytes, Sequences &counts) {
+inline SequenceStatus validateSequence(Span bytes, Sequences &counts, bool allowDualPort=false) {
     if(!bytes.data || !bytes.size || bytes.size>65536)return SequenceStatus::Bounds;
     for(size_t at=0;at<bytes.size;) {
         const auto op=bytes.data[at++];
@@ -38,9 +38,10 @@ inline SequenceStatus validateSequence(Span bytes, Sequences &counts) {
             case 1: {
                 if(n<4)return SequenceStatus::Packet;
                 const size_t length=uint32_t(p[2]) | uint32_t(p[3])<<8;
-                // Initial profile: LP commands, VC0, port A. Other transport
-                // flags require a separate host contract, never silent coercion.
-                if(p[0] || length!=n-4)return SequenceStatus::Packet;
+                // Initial profile: LP commands, VC0, port A (plus port B bit 3 for dual-link).
+                // Other transport flags require a separate host contract, never silent coercion.
+                const uint8_t allowedFlags=allowDualPort ? 0x08U : 0x00U;
+                if((p[0]&~allowedFlags) || length!=n-4)return SequenceStatus::Packet;
                 if(!((p[1]==0x05 && length==1) || (p[1]==0x15 && length==2) ||
                      (longWrite(p[1]) && length>=1)))return SequenceStatus::Packet;
                 ++counts.packets;break;
@@ -58,7 +59,7 @@ inline SequenceStatus validateSequence(Span bytes, Sequences &counts) {
     }
     return SequenceStatus::Bounds; // required END byte absent
 }
-inline Sequences parseSequences(Span block, uint8_t selectedPanel) {
+inline Sequences parseSequences(Span block, uint8_t selectedPanel, bool allowDualPort=false) {
     Sequences r;
     if(!block.data || block.size<5 || block.size>65536)return r;
     if(block.data[0]!=3){r.status=SequenceStatus::Version;return r;}
@@ -92,7 +93,7 @@ inline Sequences parseSequences(Span block, uint8_t selectedPanel) {
         const size_t n=sequenceU32(selected.data+at);at+=4;
         if(!n || n>selected.size-at)return r;
         Span bytes {selected.data+at,n};
-        r.status=validateSequence(bytes,candidate);
+        r.status=validateSequence(bytes,candidate,allowDualPort);
         if(r.status!=SequenceStatus::Valid)return r;
         r.status=SequenceStatus::Bounds;
         candidate.sequence[id]=bytes;at+=n;

@@ -412,10 +412,11 @@ template<class IO> Readout inspect(IO &io,const void *controller,size_t controll
     if(wells==UINT32_MAX || (wells&(bootScanout ? 0x403U : 3U))!=(bootScanout ? 0x403U : 3U)) {r.status=Status::DisplayState;return r;}
     uint32_t dpt=0,trans=0,conf=0,position=0,offset=0;
     const uint32_t transReg=dsi?0x6B400U:0x60400U,confReg=dsi?0x7B008U:0x70008U;
+    const uint32_t dsiEffHtotal=dsi ? dsi->effectiveHtotal() : 0U;
     const auto clippedCanvas=[&]() {
         return dsi && clippedBootSize && r.size==clippedBootSize &&
             io.readable(0x6001C) && io.readable(0x68180) && io.readable(0x68280) &&
-            io.read(0x6001C)==(((dsi->htotal&0x3fff)<<16)|(dsi->vtotal&0x3fff)) &&
+            io.read(0x6001C)==(((dsiEffHtotal&0x3fff)<<16)|(dsi->vtotal&0x3fff)) &&
             !(io.read(0x68180)&(1U<<31)) && !(io.read(0x68280)&(1U<<31));
     };
     if(bootScanout) {
@@ -423,8 +424,8 @@ template<class IO> Readout inspect(IO &io,const void *controller,size_t controll
         position=io.read(0x7018C);offset=io.read(0x701A4);
         r.surface=io.read(0x7019C);r.control=io.read(0x70180);r.stride=io.read(0x70188);r.size=io.read(0x70190);
         const auto geometry=XELPGeometry::linear(r.control,r.stride,r.size,position,offset);
-        const bool source=dsi ? !(io.read(0x60400)&(1U<<31)) && (XELPGeometry::timing(geometry,dsi->htotal,dsi->vtotal) ||
-            (clippedCanvas() && geometry.width<=(dsi->htotal&0x3fff)+1 && geometry.height<=(dsi->vtotal&0x3fff)+1)) :
+        const bool source=dsi ? !(io.read(0x60400)&(1U<<31)) && (XELPGeometry::timing(geometry,dsiEffHtotal,dsi->vtotal) ||
+            (clippedCanvas() && geometry.width<=(dsiEffHtotal&0x3fff)+1 && geometry.height<=(dsi->vtotal&0x3fff)+1)) :
             (dpt&(1U<<30)) && ((trans>>27)&15)==expectedDDI+1 &&
             (dp ? ((trans>>24)&7)==2 : ((trans>>24)&7)<=1) && XELPGeometry::rgbLinkDepth(trans);
         if (dpt==UINT32_MAX || !source || !(trans&(1U<<31)) || (conf&0xC0000000)!=0xC0000000 ||

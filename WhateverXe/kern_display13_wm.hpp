@@ -80,6 +80,20 @@ template<class IO> Latency queryLatency(IO &io) {
     return decoded;
 }
 inline uint64_t ceilDiv(uint64_t n,uint64_t d) {return n/d+(n%d!=0);}
+// Scale memory latencies when a dual-link command-mode DSC burst drains DBUF
+// faster than the nominal 60Hz mode pixel clock, without altering p.pixelHz.
+inline Latency scaleLatency(const Latency &latency,uint32_t burstKHz,uint32_t nominalKHz) {
+    if(latency.status!=Status::Complete || !nominalKHz || burstKHz<=nominalKHz)return latency;
+    auto scaled=latency;
+    auto scaleUs=[burstKHz,nominalKHz](uint32_t us) -> uint32_t {
+        if(!us)return 0;
+        const auto v=ceilDiv(uint64_t(us)*burstKHz,nominalKHz);
+        return v>65535 ? 65535 : static_cast<uint32_t>(v);
+    };
+    scaled.sagvUs=scaleUs(latency.sagvUs);
+    for(unsigned i=0;i<6;++i)scaled.us[i]=scaleUs(latency.us[i]);
+    return scaled;
+}
 // Display>=9 PIPE_WM_LINETIME is a pixel-rate quantity in 1/8us units,
 // rounded up and saturated, not masked and not divided by CDCLK. ADL-N
 // does not have the BXT/GLK IPC divide-by-two workaround.
@@ -337,7 +351,8 @@ template<class IO> Latch latch(IO &io,const Snapshot &s) {
     const auto wells=io.read(0x45404);
     if(!Display13FBIRQ::powered(wells,s.pipeIndex)) {r.status=Status::Power;return r;}
     const auto ht=io.read(timing),vt=io.read(timing+0xC);
-    const auto htotal=((ht>>16)&0x3FFF)+1,vtotal=((vt>>16)&0x3FFF)+1;
+    const auto htotal=(((ht>>16)&0x3FFF)+1)*(s.transcoders.dsi(s.pipeIndex) && s.transcoders.dsiDualLink ? 2U : 1U);
+    const auto vtotal=((vt>>16)&0x3FFF)+1;
     if(ht==UINT32_MAX || vt==UINT32_MAX || htotal!=s.primary->htotal || !s.primary->height || s.primary->height>8192 || vtotal<s.primary->height || !s.primary->pixelHz) {r.status=Status::Input;return r;}
     const auto period=ceilDiv(uint64_t(htotal)*vtotal*1000000,s.pipePixelHz);
     if(period<1000 || period>100000) {r.status=Status::Input;return r;}

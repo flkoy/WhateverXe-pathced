@@ -29,6 +29,80 @@ uint32_t XE::wrapDisplay13SetPowerState(IOService *fb,uint32_t state) {
             if(!fb || fb->getMetaClass()->getClassSize()<0x4B90)return kIOReturnNotReady;
             DSIModeScope scope(fb);if(!scope.lock)return kIOReturnNotReady;
             if(dsiLifecycleTarget(fb,Display13FBMemory::singlePath<OSObject *>(fb))) {
+#ifdef KERNEL
+                if(callbackXE->dsiProfile.dualLink && callbackXE->dsiProfile.commandMode &&
+                   callbackXE->dsiProfile.dcsBacklight && state<=2 && dsiModeTarget(fb)) {
+                    auto controller=Display13FBMemory::field<IOService *>(fb,0x1D0);
+                    auto path=Display13FBMemory::singlePath<OSObject *>(fb);
+                    auto &power=callbackXE->dsiRuntimePower;
+                    auto &c=display13FBPower;
+                    if(state<2) {
+                        if(__atomic_load_n(&dsiDualLinkFlips,__ATOMIC_RELAXED)<12U) {
+                            // Never blank OLED during initial WindowServer bringup.
+                            return kIOReturnSuccess;
+                        }
+                        if(!power.sleeping && !callbackXE->dsiPowerOffNotified && callbackXE->display13FramebufferEvent) {
+                            IORecursiveLockUnlock(scope.lock);scope.lock=nullptr;
+                            callbackXE->dsiPowerOffNotified=true;
+                            ++callbackXE->dsiPowerOffEvents;
+                            const auto event=reinterpret_cast<uint32_t (*)(IOService *,int,void *)>(callbackXE->display13FramebufferEvent);
+                            const auto status=event(fb,7,nullptr);
+                            uint32_t notice[]={1,7,status,callbackXE->dsiPowerOffEvents,callbackXE->dsiPowerOnEvents};
+                            IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIPowerNotifications",notice,sizeof(notice));
+                            if(status!=kIOReturnSuccess)return status;
+                            scope.lock=Display13FBMemory::field<IORecursiveLock *>(fb,0x4220);
+                            if(!scope.lock)return kIOReturnNotReady;
+                            IORecursiveLockLock(scope.lock);
+                            if(!dsiModeTarget(fb) || Display13FBMemory::singlePath<OSObject *>(fb)!=path ||
+                               Display13FBMemory::field<IOService *>(fb,0x1D0)!=controller)return kIOReturnNotReady;
+                        }
+                        if(!power.sleeping) {
+                            power.sleeping=true;
+                            IOMemoryMap *sendMap=nullptr;
+                            if(c.lock) {
+                                IOLockLock(c.lock);
+                                if(c.engineEnabled && !c.bridge.state.suspended && c.map &&
+                                   c.map->getVirtualAddress() && c.map->getLength()==0x1000000) {
+                                    sendMap=c.map;
+                                    sendMap->retain();
+                                }
+                                IOLockUnlock(c.lock);
+                            }
+                            if(sendMap) {
+                                dsiSendDualLinkDCS51(reinterpret_cast<volatile uint8_t *>(sendMap->getVirtualAddress()),0x0000U,2000U);
+                                sendMap->release();
+                            }
+                        }
+                        *reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(fb)+0x4284)=state;
+                        callbackXE->publishDSIBacklight();
+                        return kIOReturnSuccess;
+                    } else {
+                        const bool wasSleeping=power.sleeping;
+                        power.sleeping=false;
+                        *reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(fb)+0x4284)=2;
+                        if(wasSleeping) {
+                            const uint32_t saved=__atomic_load_n(&dsiDualLinkDCSUserLevel12,__ATOMIC_ACQUIRE);
+                            const uint32_t restore=(saved>=XELP::DSI::DCSBacklight::MinActiveLevel12 && saved<=XELP::DSI::DCSBacklight::MaxLevel12)?saved:XELP::DSI::DCSBacklight::DefaultRestoreLevel12;
+                            IOMemoryMap *sendMap=nullptr;
+                            if(c.lock) {
+                                IOLockLock(c.lock);
+                                if(c.engineEnabled && !c.bridge.state.suspended && c.map &&
+                                   c.map->getVirtualAddress() && c.map->getLength()==0x1000000) {
+                                    sendMap=c.map;
+                                    sendMap->retain();
+                                }
+                                IOLockUnlock(c.lock);
+                            }
+                            if(sendMap) {
+                                dsiSendDualLinkDCS51(reinterpret_cast<volatile uint8_t *>(sendMap->getVirtualAddress()),restore,2000U);
+                                sendMap->release();
+                            }
+                            callbackXE->publishDSIBacklight();
+                        }
+                        return kIOReturnSuccess;
+                    }
+                }
+#endif
                 if(callbackXE->dsiPowerTest && state<=2 && dsiModeTarget(fb)) {
                     auto controller=Display13FBMemory::field<IOService *>(fb,0x1D0);
                     auto path=Display13FBMemory::singlePath<OSObject *>(fb);

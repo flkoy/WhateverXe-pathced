@@ -78,6 +78,23 @@ struct ClockAllocation {
         for(unsigned p=0;p<3;++p)if(p!=phy && binding[p]==pll+1)return false;
         external[phy]=owner;binding[phy]=static_cast<uint8_t>(pll+1);return true;
     }
+    bool retainDual(unsigned phy0,unsigned phy1,unsigned pll,uintptr_t owner,const ClockSnapshot &s) {
+        if(!owner || phy0==phy1 || phy0>=s.slots() || phy1>=s.slots() || pll>=s.pllCount() || !s.valid() ||
+           s.selected(Port(phy0))!=pll || s.selected(Port(phy1))!=pll ||
+           (s.enable[pll]&0xCC000000U)!=0xCC000000U)return false;
+        if(external[phy0] || external[phy1])
+            return external[phy0]==owner && external[phy1]==owner && binding[phy0]==pll+1 && binding[phy1]==pll+1;
+        if(binding[phy0] || binding[phy1])return false;
+        for(unsigned p=0;p<(s.layout==Layout::ADLS?5U:2U);++p) {
+            if(p==phy0 || p==phy1)continue;
+            Port peer(p);
+            if(s.active(peer) && s.selected(peer)==pll)return false;
+        }
+        for(unsigned p=0;p<3;++p)if(p!=phy0 && p!=phy1 && binding[p]==pll+1)return false;
+        external[phy0]=external[phy1]=owner;
+        binding[phy0]=binding[phy1]=static_cast<uint8_t>(pll+1);
+        return true;
+    }
     // Caller must first stop/detach this link and drain its consumers under
     // the same serialized ownership scope. A closed DDI gate is insufficient.
     bool release(unsigned phy,uintptr_t owner) {

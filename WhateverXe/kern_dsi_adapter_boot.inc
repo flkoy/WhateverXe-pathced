@@ -298,13 +298,15 @@ bool XE::bindDSIResources(IOService *controller) {
         const auto saved=IOSimpleLockLockDisableInterrupt(irqLock);
         if(!irq.controller && !irq.handlers && !irq.softwareHandlers && !irq.quiescing &&
            !irq.admittedPipes && irq.state.transcoders.dsi0Pipe==UINT32_MAX && !irq.state.begun && !irq.state.enabled && !irq.state.faulted &&
-           clock.allocation.retain(0,dsiBoot.source.identity.pll,reinterpret_cast<uintptr_t>(controller),snapshot)) {
+           (dsiBoot.source.dualLink() ?
+            clock.allocation.retainDual(0,1,dsiBoot.source.identity.pll,reinterpret_cast<uintptr_t>(controller),snapshot) :
+            clock.allocation.retain(0,dsiBoot.source.identity.pll,reinterpret_cast<uintptr_t>(controller),snapshot))) {
             // Native X/Y tiled scanout and every external output use GGTT.
             // The live DSI GOP is linear, so this shared mode can be prepared
             // without disabling its plane. Retain PLL/power on any failure.
             if(XELP::DSI::prepareGGTT(io,dsiBoot,xelpMemory,dsiGGTT)) {
                 c.clippedDSIBootSize=dsiBoot.clipped ? dsiBoot.size : 0;
-                c.bootDSI=dsiBoot.source;c.transcoders.dsi0Pipe=0;
+                c.bootDSI=dsiBoot.source;c.transcoders.dsi0Pipe=0;c.transcoders.dsiDualLink=dsiBoot.source.dualLink();
                 irq.state.transcoders=c.transcoders;irq.base=c.map->getVirtualAddress();irq.lock=irqLock;
                 __atomic_store_n(&irq.admittedPipes,1U,__ATOMIC_RELEASE);
                 __atomic_store_n(&irq.controller,controller,__ATOMIC_RELEASE);
@@ -315,16 +317,18 @@ bool XE::bindDSIResources(IOService *controller) {
     }
     // External hotplug may request a different CDCLK divider. Prepare it
     // before native display users start; this is not an opt-in host trial.
+    // Dual-link Command-Mode DSC panels retain their live firmware link and
+    // use Display 13's same-divider CDCLK crawl instead of host restart.
     bool prepareExternalClock=false;
-    if(ready && !dsiPanelOnly && Display13FBTopology::multiOutputWiring(adlnOutputWiring)) {
+    if(ready && !dsiPanelOnly && !dsiBoot.source.dualLink() && Display13FBTopology::multiOutputWiring(adlnOutputWiring)) {
         const auto current=Display13Clock::read(io,display13ClockVariant());
         ready=current.status==Display13Clock::Status::Complete;
         prepareExternalClock=ready && current.nativeHz()!=current.nativeMaxHz();
     }
     IOLockUnlock(c.lock);IORecursiveLockUnlock(clock.lock);
     if(ready)dsiPublishIRQLive();
-    if(ready && dsiCommandTest)ready=probeDSICommands(controller);
-    if(ready && (dsiPanelTest || prepareExternalClock || dsi60HzClockKHz))ready=probeDSIPanel(controller,prepareExternalClock);
+    if(ready && !dsiBoot.source.dualLink() && dsiCommandTest)ready=probeDSICommands(controller);
+    if(ready && !dsiBoot.source.dualLink() && (dsiPanelTest || prepareExternalClock || dsi60HzClockKHz))ready=probeDSIPanel(controller,prepareExternalClock);
     if(ready) {
         IOLockLock(c.lock);
         using Light=XELP::DSI::Backlight;

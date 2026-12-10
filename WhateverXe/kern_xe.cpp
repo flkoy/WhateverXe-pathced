@@ -29,6 +29,7 @@
 #include "kern_display13_boot.hpp"
 #include "kern_display13_dsi_trial.hpp"
 #include "kern_dsi_readout.hpp"
+#include "kern_dsi_dcs_backlight.hpp"
 #include "kern_dsi_attributes.hpp"
 #include "kern_dsi_apple_timing.hpp"
 #include "kern_display13_firmware.hpp"
@@ -2632,6 +2633,33 @@ static void adlnCaptureKernelWaitReturn(uint8_t *owner) {
  if(!__atomic_load_n(&tglExecutionSubmitted,__ATOMIC_ACQUIRE))return;
  tglExecutionSample(9,owner,1,1,tglExecutionStreamer,tglExecutionSubmit,tglExecutionDescriptor,true);
 }
+#ifdef KERNEL
+static uint32_t dsiDualLinkFlips {0};
+static uint32_t dsiDualLinkDCSHwLock {0};
+static uint32_t dsiDualLinkDCSLastSent {UINT32_MAX};
+static uint32_t dsiDualLinkDCSUserLevel12 {XELP::DSI::DCSBacklight::DefaultRestoreLevel12};
+static bool dsiSendDualLinkDCS51(volatile uint8_t *base, uint32_t level12, unsigned maxWaitLoops = 1250U) {
+ if(!base)return false;
+ bool locked=false;
+ for(unsigned i=0;i<500U;++i) {
+  uint32_t expected=0;
+  if(__atomic_compare_exchange_n(&dsiDualLinkDCSHwLock,&expected,1U,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED)){locked=true;break;}
+  IODelay(20);
+ }
+ if(!locked)return false;
+ struct IO {
+  volatile uint8_t *base;
+  uint32_t read(uint32_t reg) const {return *reinterpret_cast<volatile uint32_t *>(base+reg);}
+  void write(uint32_t reg,uint32_t val) {*reinterpret_cast<volatile uint32_t *>(base+reg)=val;}
+  void delayUs(unsigned us) {IODelay(us);}
+  void barrier() {asm volatile("mfence":::"memory");}
+ } io{base};
+ const bool sent=XELP::DSI::DCSBacklight::sendDualLink(io,level12,maxWaitLoops)==XELP::DSI::DCSBacklight::Status::Sent;
+ if(sent)__atomic_store_n(&dsiDualLinkDCSLastSent,level12,__ATOMIC_RELEASE);
+ __atomic_store_n(&dsiDualLinkDCSHwLock,0U,__ATOMIC_RELEASE);
+ return sent;
+}
+#endif
 // Gen12 faults moved from legacy 4094 (now a MOCS entry) to CEC4.
 // These registers require GT wake, so observe only a native acquired GT client.
 struct TGLFaultRecord { uint64_t q[24];uint32_t ready; };
@@ -8850,8 +8878,24 @@ bool XE::wrapDisplay13FramebufferStart(IOService *that,IOService *provider) {
 	auto mode=OSNumber::withNumber(0ULL,32);
 	auto yTiling=OSNumber::withNumber(1ULL,32);
 	uint32_t enabled=1;
-	const bool featuresSelected=provider->getWorkLoop() && features && mode && yTiling &&
-		features->setObject("ThreadingMode",mode) && features->setObject("YTiling",yTiling) &&
+	bool featuresSelected=provider->getWorkLoop() && features && mode && yTiling &&
+		features->setObject("ThreadingMode",mode) && features->setObject("YTiling",yTiling);
+#ifdef KERNEL
+	if(featuresSelected && board.dsi && s->dsiProfile.dualLink && s->dsiProfile.commandMode) {
+		// Dual-link command-mode VESA-DSC bursts faster than nominal 60Hz pixel rate
+		// and does not support async flips or UEFI-disabled IPC throttling. Keep WM0+SAGV
+		// active, disable higher C-state WM levels, IPC, ASFU, and 30s DBUF shrink.
+		auto zero=OSNumber::withNumber(0ULL,32);
+		auto one=OSNumber::withNumber(1ULL,32);
+		featuresSelected=zero && one &&
+			features->setObject("IPCEnable",zero) &&
+			features->setObject("DisableHigherWMLevels",one) &&
+			features->setObject("ASFU",zero) &&
+			features->setObject("OptimizeForTTNFAftersec",zero);
+		OSSafeReleaseNULL(one);OSSafeReleaseNULL(zero);
+	}
+#endif
+	featuresSelected=featuresSelected &&
 		that->setProperty("FeatureControl",features) &&
 		(provider->getProperty("AAPL,GfxYTile") || provider->setProperty("AAPL,GfxYTile",&enabled,sizeof(enabled)));
 	OSSafeReleaseNULL(yTiling);OSSafeReleaseNULL(mode);OSSafeReleaseNULL(features);
@@ -9963,7 +10007,14 @@ void XE::adlnWMSetup(OSObject *plane,OSObject *path,bool cursor) {
 			// path frequency and downscale behavior rather than assuming FHD Hz.
 			auto adjust=reinterpret_cast<uint64_t (*)(void *,void *,void *,bool,void *)>(callbackXE->adlnAdjustPixelClock);
 			const auto pixel=adjust(c.controller,fb,path,cursor,nullptr);
-			p=Display13WM::plan(width,htotal,pixel,range.end-range.start,c.latency,(ipc&8) || Display13FBMemory::field<uint8_t>(c.controller,0x1B4C),yTiled,cursor ? width : ((Display13FBMemory::field<uint32_t>(plane,0x11C)>>16)&0x1FFF)+1);
+#ifdef KERNEL
+			const auto wmLatency=(pipe==0 && c.transcoders.dsi(0) && c.transcoders.dsiDualLink && c.bootDSI.command &&
+				c.bootDSI.afeKHz>callbackXE->dsiProfile.mode.clockKHz) ?
+				Display13WM::scaleLatency(c.latency,c.bootDSI.afeKHz,callbackXE->dsiProfile.mode.clockKHz) : c.latency;
+#else
+			const auto &wmLatency=c.latency;
+#endif
+			p=Display13WM::plan(width,htotal,pixel,range.end-range.start,wmLatency,(ipc&8) || Display13FBMemory::field<uint8_t>(c.controller,0x1B4C),yTiled,cursor ? width : ((Display13FBMemory::field<uint32_t>(plane,0x11C)>>16)&0x1FFF)+1);
 			if(p.status==Display13WM::Status::Complete) {
 				auto object=reinterpret_cast<uint8_t *>(plane);
 				if(cursor) {
@@ -20307,7 +20358,8 @@ bool XE::comboBeginClock(void *controller,void *port,bool enable,bool &keepPLL,v
         const bool retained=io.parked ? XELP::DSI::Restart::retainedStopped(
             io,source,t.allocation,owner,s->dsiRuntimePower.host) :
             (XELP::DSI::sourceUnchanged(io,source) &&
-             t.allocation.retain(source.identity.phy,source.identity.pll,owner,snapshot));
+             (source.dualLink() ? t.allocation.retainDual(0,1,source.identity.pll,owner,snapshot) :
+              t.allocation.retain(source.identity.phy,source.identity.pll,owner,snapshot)));
         if(source.identity.pipe!=display13FBPower.transcoders.dsi0Pipe ||
            !retained) {
             comboClockPower(power,false);IORecursiveLockUnlock(t.lock);return false;
