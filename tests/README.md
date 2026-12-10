@@ -442,3 +442,13 @@ boundary. The existing Display13 PWM branch also makes no AUX calls and preserve
 the modeled sink. `profile_admission` and `framebuffer_common[_native]` separately
 protect Display12 backend selection and installation dispatch; their combination
 is not a full kernel startup replay.
+
+`display13_coherency` exercises `Display13Coherency::apply` for Gen12 Display 13
+scanout LLC-to-DRAM coherency. It checks qualification against the observed
+native `PAT0=3`, `PAT1=0`, `MOCS1=0x50` baseline, programs `PAT2..7`
+(`0x4808..0x481C`) to `{WT, UC, WT, WT, WT, UC}` and `LE_3_WB` entries in
+`MOCS2..7` (`0x4008..0x401C`) to `0x50` (`LE_0_PAGETABLE`) while preserving
+`PAT0`, `PAT1`, `MOCS0`, `MOCS1`, `MOCS8+`, and non-WB `MOCS2..7` entries. It
+also checks zero-write idempotency, re-application after an RC6/GT reset, and
+zero-write refusal on asleep (`0xFFFFFFFF`) or unexpected GT state. Physical
+forcewake ownership and hardware scanout fidelity require hardware validation.

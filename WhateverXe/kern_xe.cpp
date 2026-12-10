@@ -27,6 +27,7 @@
 #include "kern_xelp_memory_layout.hpp"
 #include "kern_xelp_forcewake_irq.hpp"
 #include "kern_display13_boot.hpp"
+#include "kern_display13_coherency.hpp"
 #include "kern_display13_dsi_trial.hpp"
 #include "kern_dsi_readout.hpp"
 #include "kern_dsi_attributes.hpp"
@@ -2631,6 +2632,20 @@ static void adlnCaptureKernelWaitReturn(uint8_t *owner) {
  // opportunistic later native wakes, and preserve immutable slot ownership.
  if(!__atomic_load_n(&tglExecutionSubmitted,__ATOMIC_ACQUIRE))return;
  tglExecutionSample(9,owner,1,1,tglExecutionStreamer,tglExecutionSubmit,tglExecutionDescriptor,true);
+}
+// Gen12 PAT/MOCS live in the GT forcewake domain; update only under an
+// already-acquired native GT wake.
+static void adlnSyncDisplayCoherency(uint8_t *owner,unsigned client) {
+ if(owner!=tglHost.owner || client>15 || (owner[0x1191]&0x10))return;
+ auto b=tglHostBase();if(!b)return;
+ const auto ack=*reinterpret_cast<volatile uint32_t *>(b+0x130044);
+ if(!(ack&(1U<<client)))return;
+ struct IO {
+  volatile uint8_t *base;
+  uint32_t read(uint32_t reg) const {return *reinterpret_cast<volatile uint32_t *>(base+reg);}
+  void write(uint32_t reg,uint32_t value) {*reinterpret_cast<volatile uint32_t *>(base+reg)=value;}
+ } io{b};
+ Display13Coherency::apply(io);
 }
 // Gen12 faults moved from legacy 4094 (now a MOCS entry) to CEC4.
 // These registers require GT wake, so observe only a native acquired GT client.
@@ -17313,6 +17328,7 @@ void XE::wrapAlderLakeNExecutionWake(void *owner,bool enable,unsigned domains,un
     tglFaultSample(1+i,static_cast<uint8_t *>(owner),client);break;
    }
   }
+  adlnSyncDisplayCoherency(static_cast<uint8_t *>(owner),client);
  }
  if(!(domains&1) || !__atomic_load_n(&tglExecutionSubmitted,__ATOMIC_ACQUIRE))return;
  const auto start=__atomic_load_n(&tglExecutionStart,__ATOMIC_ACQUIRE);
