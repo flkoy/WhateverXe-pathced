@@ -11,7 +11,8 @@ bool XE::dsiNativeUpdateAllowed(IOService *fb) {
     if(!dsiLifecycleTarget(fb,path))return true;
     auto &c=display13FBPower;if(!c.lock || dsiFixedMode.changingThread || dsiFixedMode.presentationFault)return false;
     IOLockLock(c.lock);
-    const bool ready=(!dsiPendingTarget(fb) || (dsiPublishedTarget(fb) && dsiPendingBacking.modeReady)) && !callbackXE->dsiStopAttempted && callbackXE->dsiResourcesReady &&
+    const bool ready=(!dsiPendingTarget(fb) || (dsiPublishedTarget(fb) && dsiPendingBacking.modeReady)) &&
+        !callbackXE->dsiStopAttempted && !callbackXE->dsiRuntimePower.sleeping && callbackXE->dsiResourcesReady &&
         !c.memoryFaulted && !c.clockFaulted && !c.bridge.state.faulted && !c.bridge.state.suspended &&
         !c.dbuf.faulted && !c.watermarkFaulted && c.pipe[0].memoryFramebuffer==fb && !c.pipe[0].destroyingPath &&
         c.transcoders.dsi0Pipe==0 && path && path->getMetaClass()->getClassSize()>=0x3730 &&
@@ -74,7 +75,12 @@ int XE::beginDSIFramebufferWriter(IOService *fb) {
 }
 
 uint32_t XE::wrapDSIFlipTransaction(IOService *fb,void *transaction,uint64_t options,void *params) {
-    const int token=beginDSIFramebufferWriter(fb);if(token<0) {recordDSIClient(fb,13,options,kIOReturnNotReady);return kIOReturnNotReady;}
+    const int token=beginDSIFramebufferWriter(fb);if(token<0) {
+#ifdef KERNEL
+        if(callbackXE->dsiRuntimePower.sleeping)__atomic_fetch_add(&wexDSIDCSDiag[18],1U,__ATOMIC_RELAXED);
+#endif
+        recordDSIClient(fb,13,options,kIOReturnNotReady);return kIOReturnNotReady;
+    }
 #ifdef KERNEL
     if(token==1 && callbackXE->dsiProfile.dualLink)__atomic_fetch_add(&wexDSIFlipDiag[6],1U,__ATOMIC_RELAXED);
 #endif
@@ -129,7 +135,11 @@ uint32_t XE::wrapDSISetAttribute(IOService *fb,uint32_t attribute,uintptr_t valu
                 // IOGraphics sends spwr before restart or power-off. Park the adopted
                 // panel through its own power path while display resources are live.
                 if(attribute==kIOSystemPowerAttribute &&
-                   (callbackXE->dsiPowerTest || (callbackXE->dsiProfile.dualLink && callbackXE->dsiProfile.commandMode && callbackXE->dsiProfile.dcsBacklight)) &&
+                   (callbackXE->dsiPowerTest
+#ifdef KERNEL
+                    || (callbackXE->dsiProfile.dualLink && callbackXE->dsiProfile.commandMode && callbackXE->dsiProfile.dcsBacklight)
+#endif
+                   ) &&
                    dsiModeTarget(fb) &&
                    (value==kIOMessageSystemWillRestart || value==kIOMessageSystemWillPowerOff)) {
                     IORecursiveLockUnlock(scope.lock);scope.lock=nullptr;
@@ -196,16 +206,6 @@ uint32_t XE::setDSIBrightness(IOService *fb,uintptr_t value) {
     auto &c=display13FBPower;
     if(value>XELP::DSI::Backlight::Maximum)return kIOReturnBadArgument;
     if(!c.lock || !dsiModeTarget(fb))return kIOReturnNotReady;
-    const bool awake=dsiNativeUpdateAllowed(fb);
-    IOLockLock(c.lock);
-    const bool owned=dsiResourcesReady && dsiBacklight.initialized && !dsiRuntimePower.failed &&
-        !dsiBacklight.faulted && !c.memoryFaulted && !c.clockFaulted && !c.watermarkFaulted &&
-        !c.bridge.state.faulted && !c.bridge.state.suspended && !c.dbuf.faulted &&
-        c.pipe[0].memoryFramebuffer==fb && !c.pipe[0].destroyingPath &&
-        Display13FBMemory::field<IOService *>(fb,0x1D0)==c.controller &&
-        c.controller==adlnTopologyController && adlnWriterMappingBound();
-    const bool deferred=owned && dsiPowerTest && dsiRuntimePower.sleeping && dsiStopAttempted &&
-        dsiStop.complete() && dsiPanelStop.complete && dsiIRQParked && !dsiMemoryReleased && !dsiDDIReleased;
 #ifdef KERNEL
     if(dsiBacklight.dcsMode && dsiProfile.dualLink && dsiProfile.commandMode) {
         __atomic_fetch_add(&wexDSIDCSDiag[1],1U,__ATOMIC_RELAXED);
@@ -216,33 +216,69 @@ uint32_t XE::setDSIBrightness(IOService *fb,uintptr_t value) {
             __atomic_store_n(&wexDSIDCSUserLevel12,level12,__ATOMIC_RELEASE);
             __atomic_store_n(&wexDSIDCSDiag[8],level12,__ATOMIC_RELAXED);
         }
-        const bool dcsSleeping=dsiRuntimePower.sleeping;
-        const bool accepted=owned && !dsiStopAttempted && dsiBacklight.request(value);
         bool complete=false;
         IOMemoryMap *sendMap=nullptr;
-        if(accepted) {
-            dsiBacklight.applied=level12;
-            ++dsiBacklight.writes;
-            *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(c.controller)+0xE58)=dsiBacklight.requested;
-            complete=true;
-            if(!dcsSleeping && awake && c.engineEnabled && c.map && c.map->getVirtualAddress() &&
-               c.map->getLength()==0x1000000 && __atomic_load_n(&wexDSIFlipDiag[1],__ATOMIC_RELAXED)>=12U &&
-               level12!=__atomic_load_n(&wexDSIDCSLastSent,__ATOMIC_ACQUIRE)) {
-                sendMap=c.map;
-                sendMap->retain();
-            } else {
-                __atomic_fetch_add(&wexDSIDCSDiag[5],1U,__ATOMIC_RELAXED);
+        {
+            // Hold FB mutex only for the microsecond software check/update, never across DCS TX wait.
+            DSIModeScope fbScope(fb);
+            if(!fbScope.lock)return kIOReturnNotReady;
+            const bool awake=dsiNativeUpdateAllowed(fb);
+            IOLockLock(c.lock);
+            const bool owned=dsiResourcesReady && dsiBacklight.initialized && !dsiRuntimePower.failed &&
+                !dsiBacklight.faulted && !c.memoryFaulted && !c.clockFaulted && !c.watermarkFaulted &&
+                !c.bridge.state.faulted && !c.bridge.state.suspended && !c.dbuf.faulted &&
+                c.pipe[0].memoryFramebuffer==fb && !c.pipe[0].destroyingPath &&
+                Display13FBMemory::field<IOService *>(fb,0x1D0)==c.controller &&
+                c.controller==adlnTopologyController && adlnWriterMappingBound();
+            const bool dcsSleeping=dsiRuntimePower.sleeping;
+            const bool accepted=owned && !dsiStopAttempted && dsiBacklight.request(value);
+            if(accepted) {
+                dsiBacklight.applied=level12;
+                ++dsiBacklight.writes;
+                *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(c.controller)+0xE58)=dsiBacklight.requested;
+                complete=true;
+                const uint32_t prevSent=__atomic_load_n(&wexDSIDCSLastSent,__ATOMIC_ACQUIRE);
+                if(!dcsSleeping && awake && c.engineEnabled && c.map && c.map->getVirtualAddress() &&
+                   c.map->getLength()==0x1000000 && __atomic_load_n(&wexDSIFlipDiag[1],__ATOMIC_RELAXED)>=12U &&
+                   level12!=prevSent) {
+                    const uint32_t delta=(prevSent==UINT32_MAX)?UINT32_MAX:(level12>prevSent?(level12-prevSent):(prevSent-level12));
+                    const bool endpoint=(level12==0x0040U || level12==0x0FFFU);
+                    uint64_t ticks=0,nowNs=0;
+                    clock_get_uptime(&ticks);
+                    absolutetime_to_nanoseconds(ticks,&nowNs);
+                    const uint64_t prevNs=__atomic_load_n(&wexDSIDCSLastSendNs,__ATOMIC_ACQUIRE);
+                    const bool paceOk=(prevSent==UINT32_MAX || endpoint || delta>=16U || (nowNs>=prevNs && (nowNs-prevNs)>=33000000ULL));
+                    if(paceOk) {
+                        sendMap=c.map;
+                        sendMap->retain();
+                    } else {
+                        __atomic_fetch_add(&wexDSIDCSDiag[5],1U,__ATOMIC_RELAXED);
+                        __atomic_fetch_add(&wexDSIDCSDiag[21],1U,__ATOMIC_RELAXED);
+                    }
+                } else {
+                    __atomic_fetch_add(&wexDSIDCSDiag[5],1U,__ATOMIC_RELAXED);
+                }
             }
+            IOLockUnlock(c.lock);
         }
-        IOLockUnlock(c.lock);
         if(sendMap) {
-            dsiSendDualLinkDCS51(reinterpret_cast<volatile uint8_t *>(sendMap->getVirtualAddress()),level12,1250);
+            dsiSendDualLinkDCS51(reinterpret_cast<volatile uint8_t *>(sendMap->getVirtualAddress()),level12,1500);
             sendMap->release();
         }
         publishDSIBacklight();
         return complete?kIOReturnSuccess:kIOReturnNotReady;
     }
 #endif
+    const bool awake=dsiNativeUpdateAllowed(fb);
+    IOLockLock(c.lock);
+    const bool owned=dsiResourcesReady && dsiBacklight.initialized && !dsiRuntimePower.failed &&
+        !dsiBacklight.faulted && !c.memoryFaulted && !c.clockFaulted && !c.watermarkFaulted &&
+        !c.bridge.state.faulted && !c.bridge.state.suspended && !c.dbuf.faulted &&
+        c.pipe[0].memoryFramebuffer==fb && !c.pipe[0].destroyingPath &&
+        Display13FBMemory::field<IOService *>(fb,0x1D0)==c.controller &&
+        c.controller==adlnTopologyController && adlnWriterMappingBound();
+    const bool deferred=owned && dsiPowerTest && dsiRuntimePower.sleeping && dsiStopAttempted &&
+        dsiStop.complete() && dsiPanelStop.complete && dsiIRQParked && !dsiMemoryReleased && !dsiDDIReleased;
     struct IO:Display13FBBootIO {
         bool owned;IO(IOMemoryMap *m,bool o):Display13FBBootIO{m},owned(o){}
         bool ready(){return owned;}
@@ -268,6 +304,18 @@ uint32_t XE::wrapDSISetConnectionAttribute(IOService *fb,int32_t connection,uint
             DSIModeScope scope(fb);if(!scope.lock)return kIOReturnNotReady;
             if(dsiLifecycleTarget(fb,Display13FBMemory::singlePath<OSObject *>(fb))) {
                 if(connection!=0)return kIOReturnUnsupported;
+#ifdef KERNEL
+                if((attribute==0x706F7772 || attribute==0x70777273) && value<=2 &&
+                   callbackXE->dsiProfile.dualLink && callbackXE->dsiProfile.commandMode && callbackXE->dsiProfile.dcsBacklight) {
+                    IORecursiveLockUnlock(scope.lock);scope.lock=nullptr;
+                    return wrapDisplay13SetPowerState(fb,static_cast<uint32_t>(value));
+                }
+                if(attribute==0x626B6C74 && callbackXE->dsiBacklight.dcsMode &&
+                   callbackXE->dsiProfile.dualLink && callbackXE->dsiProfile.commandMode) {
+                    IORecursiveLockUnlock(scope.lock);scope.lock=nullptr;
+                    return callbackXE->setDSIBrightness(fb,value);
+                }
+#endif
                 if(attribute==0x626B6C74)return callbackXE->setDSIBrightness(fb,value);
                 if(XELP::DSI::AppleAdapter::transportConnectionAttribute(attribute))return kIOReturnUnsupported;
                 token=beginDSIFramebufferWriter(fb);if(token<0)return kIOReturnNotReady;

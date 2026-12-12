@@ -294,8 +294,21 @@ static bool dsiFlipDiagSerialize(void *,void *,OSSerialize *serializer) {
     const bool ok=data->serialize(serializer);data->release();return ok;
 }
 static bool dsiDCSBacklightSerialize(void *,void *,OSSerialize *serializer) {
-    uint32_t copy[16] {};
-    for(unsigned i=0;i<16;++i)copy[i]=__atomic_load_n(&wexDSIDCSDiag[i],__ATOMIC_ACQUIRE);
+    uint32_t copy[24] {};
+    for(unsigned i=0;i<24;++i)copy[i]=__atomic_load_n(&wexDSIDCSDiag[i],__ATOMIC_ACQUIRE);
+    auto &c=display13FBPower;
+    if(c.lock) {
+        IOLockLock(c.lock);
+        if(c.engineEnabled && !c.bridge.state.suspended && c.map &&
+           c.map->getVirtualAddress() && c.map->getLength()==0x1000000) {
+            auto base=reinterpret_cast<volatile uint8_t *>(c.map->getVirtualAddress());
+            const auto wells=*reinterpret_cast<volatile uint32_t *>(base+0x45404);
+            if(Display13FBIRQ::powered(wells,0)) {
+                copy[23]=*reinterpret_cast<volatile uint32_t *>(base+0x6B034);
+            }
+        }
+        IOLockUnlock(c.lock);
+    }
     auto data=OSData::withBytes(copy,sizeof(copy));if(!data)return false;
     const bool ok=data->serialize(serializer);data->release();return ok;
 }

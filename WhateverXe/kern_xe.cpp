@@ -2639,12 +2639,13 @@ static TGLFaultRecord tglFault[5];
 // Gen12 PAT/MOCS display-coherency configuration + flip/FBC/DCS backlight counters.
 static uint32_t wexDSIPatRecord[24] {1};
 static uint32_t wexDSIFlipDiag[16] {1};
-static uint32_t wexDSIDCSDiag[16] {1};
+static uint32_t wexDSIDCSDiag[24] {2};
 #ifdef KERNEL
 static uint32_t wexDSIDCSHwLock {0};
 static uint32_t wexDSIDCSLastSent {UINT32_MAX};
 static uint32_t wexDSIDCSUserLevel12 {0x0800U};
-static bool dsiSendDualLinkDCS51(volatile uint8_t *base, uint32_t level12, int maxWaitLoops = 1250) {
+static uint64_t wexDSIDCSLastSendNs {0};
+static bool dsiSendDualLinkDCS51(volatile uint8_t *base, uint32_t level12, int maxWaitLoops = 1500) {
  if(!base || level12>0x0FFFU)return false;
  // Verify Pipe A power well and both DSI0/DSI1 transcoders are live before touching TX FIFO.
  const auto wells=*reinterpret_cast<volatile uint32_t *>(base+0x45404);
@@ -2658,13 +2659,30 @@ static bool dsiSendDualLinkDCS51(volatile uint8_t *base, uint32_t level12, int m
   IODelay(20);
  }
  if(!locked)return false;
- // Wait up to 25-40ms for both DSI0 & DSI1 HS transfers to go idle.
- // Never inject LP DCS commands during an active dual-link HS frame transfer.
- bool idle=false;uint32_t lastFrm=0;
+ // Wait for the 1 -> 0 falling edge of DSI_FRAME_IN_PROGRESS (bit 0) on both DSI0 & DSI1
+ // so LP DCS commands always land at the very start of the ~6 ms inter-frame idle window
+ // rather than racing the next 60 Hz TE pulse. Fall back if continuously idle for >= 20 ms.
+ bool idle=false,seenActive=false,usedFallingEdge=false;
+ int idleStreak=0;
+ uint32_t lastFrm=0;
  for(int i=0;i<maxWaitLoops;++i) {
   lastFrm=*reinterpret_cast<volatile uint32_t *>(base+0x6B034) |
           *reinterpret_cast<volatile uint32_t *>(base+0x6B834);
-  if((lastFrm&0x80000001U)==0U){idle=true;break;}
+  if(lastFrm==UINT32_MAX)break;
+  if((lastFrm&0x80000001U)!=0U) {
+   seenActive=true;
+   idleStreak=0;
+  } else {
+   if(seenActive) {
+    idle=true;
+    usedFallingEdge=true;
+    break;
+   }
+   if(++idleStreak>=1000) {
+    idle=true;
+    break;
+   }
+  }
   IODelay(20);
  }
  __atomic_store_n(&wexDSIDCSDiag[11],lastFrm,__ATOMIC_RELAXED);
@@ -2690,6 +2708,15 @@ static bool dsiSendDualLinkDCS51(volatile uint8_t *base, uint32_t level12, int m
   __atomic_store_n(&wexDSIDCSHwLock,0U,__ATOMIC_RELEASE);
   return false;
  }
+ // Final guard right before TX FIFO write: never inject LP packets if HS transfer started.
+ const uint32_t preWriteFrm=*reinterpret_cast<volatile uint32_t *>(base+0x6B034) |
+                            *reinterpret_cast<volatile uint32_t *>(base+0x6B834);
+ if(preWriteFrm==UINT32_MAX || (preWriteFrm&0x80000001U)!=0U) {
+  __atomic_store_n(&wexDSIDCSDiag[11],preWriteFrm,__ATOMIC_RELAXED);
+  __atomic_fetch_add(&wexDSIDCSDiag[3],1U,__ATOMIC_RELAXED);
+  __atomic_store_n(&wexDSIDCSHwLock,0U,__ATOMIC_RELEASE);
+  return false;
+ }
  // MIPI DCS 0x51 12-bit Long Write (DT=0x39, WC=3, LP mode, PAYLOAD_PRESENT) to both DSI0 & DSI1.
  const uint32_t pyld=0x51U | (((level12>>8)&0x0FU)<<8) | ((level12&0xFFU)<<16);
  const uint32_t hdr=0xC0000339U;
@@ -2698,10 +2725,16 @@ static bool dsiSendDualLinkDCS51(volatile uint8_t *base, uint32_t level12, int m
  *reinterpret_cast<volatile uint32_t *>(base+0x6B904)=pyld;
  *reinterpret_cast<volatile uint32_t *>(base+0x6B900)=hdr;
  asm volatile("mfence":::"memory");
- IODelay(150);
+ IODelay(50);
+ uint64_t ticks=0,nowNs=0;
+ clock_get_uptime(&ticks);
+ absolutetime_to_nanoseconds(ticks,&nowNs);
+ __atomic_store_n(&wexDSIDCSLastSendNs,nowNs,__ATOMIC_RELEASE);
  __atomic_store_n(&wexDSIDCSLastSent,level12,__ATOMIC_RELEASE);
  __atomic_store_n(&wexDSIDCSDiag[7],level12,__ATOMIC_RELAXED);
  __atomic_fetch_add(&wexDSIDCSDiag[2],1U,__ATOMIC_RELAXED);
+ if(usedFallingEdge)__atomic_fetch_add(&wexDSIDCSDiag[19],1U,__ATOMIC_RELAXED);
+ else __atomic_fetch_add(&wexDSIDCSDiag[20],1U,__ATOMIC_RELAXED);
  __atomic_store_n(&wexDSIDCSHwLock,0U,__ATOMIC_RELEASE);
  return true;
 }
