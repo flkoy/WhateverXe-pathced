@@ -502,6 +502,26 @@ bool XE::wrapDSIScalerSupport(void *scaler,uint32_t outputW,uint32_t outputH,
     uint32_t sourceW,uint32_t sourceH,uint64_t clock,uint32_t flags,bool format) {
     auto fb=scaler ? Display13FBMemory::field<IOService *>(scaler,0x10) : nullptr;
     if(dsiModeTarget(fb))return false;
+#ifdef KERNEL
+    // External HiDPI scaled modes (e.g. 3840x2160 or 2880x1620 -> 2560x1440)
+    // exceed htotal (2720) or push downscale pixel rate past CDCLK/SAGV if routed
+    // through the hardware Pipe Scaler, failing Display13WM::yTiledLevel
+    // (htotal < width) and poisoning c.watermarkFaulted (blacking out both screens).
+    // Returning false cleanly selects Apple's native Metal GPU scaling path (same as
+    // FB0), keeping native 1:1 physical scanout planes and valid watermarks at all
+    // refresh rates including 144Hz HiDPI.
+    if(callbackXE->adlnOutputWiring.dsi && fb && fb->getMetaClass()->getClassSize()>=0x4B90 &&
+       Display13FBMemory::field<uint32_t>(fb,0x1DC)>0 &&
+       (sourceW!=outputW || sourceH!=outputH)) {
+        static uint32_t extScalerBlocked=0;
+        const uint32_t n=__sync_add_and_fetch(&extScalerBlocked,1);
+        if(n<=16 || (n&15)==0) {
+            uint64_t rec[] {1,n,outputW,outputH,sourceW,sourceH,clock};
+            IORegistryEntry::getRegistryRoot()->setProperty("WEXExtScalerGPUFallback",rec,sizeof(rec));
+        }
+        return false;
+    }
+#endif
     return FunctionCast(wrapDSIScalerSupport,callbackXE->orgDSIScalerSupport)(
         scaler,outputW,outputH,sourceW,sourceH,clock,flags,format);
 }

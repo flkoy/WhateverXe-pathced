@@ -50,10 +50,24 @@ static DSIFixedModeOwner dsiFixedMode;
 static bool dsiModeTarget(IOService *fb) {
     return fb && __atomic_load_n(&dsiFixedMode.framebuffer,__ATOMIC_ACQUIRE)==fb;
 }
-static uintptr_t dsiLogicalSurface(const void *fb) {
+static uintptr_t dsiLogicalSurface(const void *fb,size_t fbBytes=0x4B90) {
     const auto &o=dsiFixedMode;
-    return fb && __atomic_load_n(&o.framebuffer,__ATOMIC_ACQUIRE)==fb ?
-        __atomic_load_n(&o.logical,__ATOMIC_ACQUIRE) : 0;
+    if(!fb)return 0;
+    if(__atomic_load_n(&o.framebuffer,__ATOMIC_ACQUIRE)==fb)
+        return __atomic_load_n(&o.logical,__ATOMIC_ACQUIRE);
+#ifdef KERNEL
+    // On external framebuffers (FB1/FB2), Apple's native GPU-scaled HiDPI path
+    // (allocateLogicalBuffer when FB+0x4338 & 0x30 is set) stores the logical
+    // render surface record at FB+0x4340. Allow Display13FBMemory::associations
+    // to recognize that native logical buffer instead of rejecting FB1 as
+    // Status::Association and poisoning c.watermarkFaulted at adlnWMSetup.
+    if(display13FBPower.transcoders.dsi(0) && fbBytes>=0x4B90 &&
+       Display13FBMemory::field<uint32_t>(fb,0x1DC)>0 &&
+       (Display13FBMemory::field<uint32_t>(fb,0x4338)&0x30)) {
+        return Display13FBMemory::field<uintptr_t>(fb,0x4340);
+    }
+#endif
+    return 0;
 }
 static const XELP::DSI::AppleAdapter::Timing *dsiPresentation(uint32_t mode) {
     auto &o=dsiFixedMode;
