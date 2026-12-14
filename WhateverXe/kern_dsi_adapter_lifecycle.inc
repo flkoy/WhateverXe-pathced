@@ -74,18 +74,148 @@ int XE::beginDSIFramebufferWriter(IOService *fb) {
     return beginDSINativeWriter(Display13FBMemory::field<IOService *>(fb,0x1D0),fb);
 }
 
+#ifdef KERNEL
+static uint32_t wexDSIPW2PruneAttempts {0};
+
+// On Xe-LPD (Display 13), Pipe A + VDSC/Splitter + Combo A/B DSI depend only on PW1 + Pipe A
+// (Linux v6.12 intel_display_power_map.c & intel_vdsc.c). UEFI leaves PW2 + Pipe B + Pipe C
+// requested in 0x45404 (0xFC0F), which Display13Power marks as borrowed. Once Pipe A DSI is
+// live and no external display uses Pipe B/C or TC ports, release Pipe C -> Pipe B -> PW2 so
+// unused wells power down (0xFC0F -> 0x0C03) while Display13Power::acquire can re-enable them
+// cleanly on future Type-C hotplug.
+static void dsiPruneUnusedPowerWells() {
+    uint32_t expected=0;
+    if(!__atomic_compare_exchange_n(&wexDSIPW2PruneDone,&expected,1U,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED))return;
+    auto &c=display13FBPower;
+    auto &irq=display13FBIRQ;
+    if(!c.lock || !irq.lock) {
+        __atomic_store_n(&wexDSIPW2PruneDone,0U,__ATOMIC_RELEASE);
+        return;
+    }
+    const uint32_t attempt=++wexDSIPW2PruneAttempts;
+    uint32_t receipt[8] {2,0,0,0,0,0,0,0};
+    uint32_t failMask=0;
+    bool pruned=false;
+    IOLockLock(c.lock);
+    auto &st=c.bridge.state;
+    const bool mapValid=c.map && c.map->getVirtualAddress() && c.map->getLength()==0x1000000;
+    if(!c.engineEnabled)failMask|=1U<<0;
+    if(st.faulted || st.suspended || !st.ready)failMask|=1U<<1;
+    if(!mapValid)failMask|=1U<<2;
+    if(c.transcoders.dsi0Pipe!=0)failMask|=1U<<3;
+    if(c.pipe[1].memoryFramebuffer)failMask|=1U<<4;
+    if(c.pipe[2].memoryFramebuffer)failMask|=1U<<5;
+    if(c.dbuf.selected&6U)failMask|=1U<<6;
+    if(c.bridge.auxBusy())failMask|=1U<<7;
+    receipt[3]=st.borrowed;
+    uint32_t refMask=0;
+    {
+        using D=Display13Power::Domain;
+        const unsigned checkDomains[] {
+            static_cast<unsigned>(D::PW2),static_cast<unsigned>(D::PipeB),static_cast<unsigned>(D::PipeC),
+            static_cast<unsigned>(D::DDITC1),static_cast<unsigned>(D::AUXTC1),
+            static_cast<unsigned>(D::DDITC2),static_cast<unsigned>(D::AUXTC2),
+            static_cast<unsigned>(D::DDITC3),static_cast<unsigned>(D::AUXTC3),
+            static_cast<unsigned>(D::DDITC4),static_cast<unsigned>(D::AUXTC4)
+        };
+        for(unsigned i=0;i<arrsize(checkDomains);++i) {
+            if(st.refs[checkDomains[i]])refMask|=1U<<i;
+        }
+    }
+    if(refMask)failMask|=1U<<8;
+    bool irqIdleBC=false;
+    if(!failMask) {
+        const auto saved=IOSimpleLockLockDisableInterrupt(irq.lock);
+        irqIdleBC=!irq.quiescing && !irq.state.faulted &&
+            !(irq.state.active&6U) && !(irq.admittedPipes&6U);
+        IOSimpleLockUnlockEnableInterrupt(irq.lock,saved);
+        if(!irqIdleBC)failMask|=1U<<9;
+    }
+    if(mapValid) {
+        auto base=reinterpret_cast<volatile uint8_t *>(c.map->getVirtualAddress());
+        auto rd=[base](uint32_t r)->uint32_t{return *reinterpret_cast<volatile uint32_t *>(base+r);};
+        auto wr=[base](uint32_t r,uint32_t v){*reinterpret_cast<volatile uint32_t *>(base+r)=v;};
+        const uint32_t before=rd(0x45404);
+        receipt[1]=before;
+        if(!failMask) {
+            bool pipesQuiet=(before!=UINT32_MAX && (before&0x0C03U)==0x0C03U);
+            if(pipesQuiet && Display13FBIRQ::powered(before,1)) {
+                if((rd(0x61400)&0x80000000U) || (rd(0x71008)&0xC0000000U) || (rd(0x71180)&0x80000000U) ||
+                   (rd(Display13FBIRQ::PipeIIR(1)+4)&~rd(Display13FBIRQ::PipeIIR(1)-4)))pipesQuiet=false;
+            }
+            if(pipesQuiet && Display13FBIRQ::powered(before,2)) {
+                if((rd(0x62400)&0x80000000U) || (rd(0x72008)&0xC0000000U) || (rd(0x72180)&0x80000000U) ||
+                   (rd(Display13FBIRQ::PipeIIR(2)+4)&~rd(Display13FBIRQ::PipeIIR(2)-4)))pipesQuiet=false;
+            }
+            if(!pipesQuiet)failMask|=1U<<10;
+            receipt[5]=pipesQuiet ? 1U : 0U;
+            if(pipesQuiet) {
+                using D=Display13Power::Domain;
+                struct Step { D dom; uint32_t req; uint32_t stat; uint32_t flag; };
+                const Step steps[] {
+                    {D::PipeC, 1U<<15, 1U<<14, 1U<<1},
+                    {D::PipeB, 1U<<13, 1U<<12, 1U<<2},
+                    {D::PW2,   1U<<3,  1U<<2,  1U<<3},
+                };
+                for(const auto &s:steps) {
+                    const uint32_t cur=rd(0x45404);
+                    if(cur==UINT32_MAX || (cur&0x0C03U)!=0x0C03U)break;
+                    const uint32_t dmask=Display13Power::bit(s.dom);
+                    if(cur&s.req) {
+                        wr(0x45404,cur&~s.req);
+                        for(unsigned us=0;us<500;++us) {
+                            if(!(rd(0x45404)&s.stat))break;
+                            IODelay(1);
+                        }
+                    }
+                    if(!(rd(0x45404)&s.req)) {
+                        st.borrowed&=~dmask;
+                        st.owned&=~dmask;
+                        receipt[5]|=s.flag;
+                    }
+                }
+                receipt[2]=rd(0x45404);
+                receipt[4]=st.borrowed;
+                receipt[6]=1U;
+                pruned=true;
+                IOLog("WEX-DSI pruned unused power wells (attempt=%u): 0x45404 0x%08x -> 0x%08x (borrowed 0x%x -> 0x%x flags=0x%x)\n",
+                      attempt,receipt[1],receipt[2],receipt[3],receipt[4],receipt[5]);
+            }
+        } else {
+            receipt[2]=before;
+            receipt[4]=st.borrowed;
+            receipt[5]=refMask;
+        }
+    }
+    receipt[7]=(attempt<<16)|(failMask&0xFFFFU);
+    IOLockUnlock(c.lock);
+    IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIPowerWellPrune",receipt,sizeof(receipt));
+    __atomic_store_n(&wexDSIPW2PruneDone,(pruned || attempt>=16U) ? 2U : 0U,__ATOMIC_RELEASE);
+}
+#endif
+
 uint32_t XE::wrapDSIFlipTransaction(IOService *fb,void *transaction,uint64_t options,void *params) {
     const int token=beginDSIFramebufferWriter(fb);if(token<0) {
-#ifdef KERNEL
-        if(callbackXE->dsiRuntimePower.sleeping)__atomic_fetch_add(&wexDSIDCSDiag[18],1U,__ATOMIC_RELAXED);
-#endif
         recordDSIClient(fb,13,options,kIOReturnNotReady);return kIOReturnNotReady;
     }
 #ifdef KERNEL
-    if(token==1 && callbackXE->dsiProfile.dualLink)__atomic_fetch_add(&wexDSIFlipDiag[6],1U,__ATOMIC_RELAXED);
+    if(token==1 && callbackXE->dsiProfile.dualLink) {
+        __atomic_fetch_add(&wexDSIFlipDiag[6],1U,__ATOMIC_RELAXED);
+        if(__atomic_load_n(&wexDSIDCSBlanked,__ATOMIC_RELAXED))
+            __atomic_fetch_add(&wexDSIDCSDiag[18],1U,__ATOMIC_RELAXED);
+    }
 #endif
     const auto result=FunctionCast(wrapDSIFlipTransaction,callbackXE->orgDSITransaction[0])(fb,transaction,options,params);
     endDSINativeWriter(token);
+#ifdef KERNEL
+    if(token==1 && callbackXE->dsiProfile.dualLink &&
+       __atomic_load_n(&wexDSIPW2PruneDone,__ATOMIC_RELAXED)<2U) {
+        const uint32_t flips=__atomic_load_n(&wexDSIFlipDiag[6],__ATOMIC_RELAXED);
+        if(flips>=120U && ((flips-120U)%60U)==0U) {
+            dsiPruneUnusedPowerWells();
+        }
+    }
+#endif
     const uint64_t flags=params ? Display13FBMemory::field<uint32_t>(params,0x34) : 0;
     recordDSIClient(fb,13,(options&UINT32_MAX)|(flags<<32),result);return result;
 }
@@ -181,10 +311,18 @@ void XE::recordDSIAttribute(IOService *fb,unsigned event,uint32_t attribute,uint
 void XE::publishDSIBacklight() {
     auto &c=display13FBPower;if(!c.lock)return;
     IOLockLock(c.lock);const auto &b=dsiBacklight;
+    const bool sleeping=dsiRuntimePower.sleeping
+#ifdef KERNEL
+        || (__atomic_load_n(&wexDSIDCSBlanked,__ATOMIC_ACQUIRE)!=0U)
+#endif
+        ;
     uint64_t receipt[]={1,b.initialized,b.faulted,b.requested,b.applied,b.pwm.period,b.minimum,
-        b.control,b.requests,b.writes,dsiRuntimePower.sleeping};
+        b.control,b.requests,b.writes,sleeping};
     IOLockUnlock(c.lock);
     IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIBacklight",receipt,sizeof(receipt));
+#ifdef KERNEL
+    IORegistryEntry::getRegistryRoot()->setProperty("WEXDRRBuild","Stage2-v3-AB2r9-20261214");
+#endif
 }
 
 // Exact donor setAttribute('bksv') stores its 32-bit value at controller+E5C.
@@ -230,7 +368,7 @@ uint32_t XE::setDSIBrightness(IOService *fb,uintptr_t value) {
                 c.pipe[0].memoryFramebuffer==fb && !c.pipe[0].destroyingPath &&
                 Display13FBMemory::field<IOService *>(fb,0x1D0)==c.controller &&
                 c.controller==adlnTopologyController && adlnWriterMappingBound();
-            const bool dcsSleeping=dsiRuntimePower.sleeping;
+            const bool dcsSleeping=dsiRuntimePower.sleeping || (__atomic_load_n(&wexDSIDCSBlanked,__ATOMIC_ACQUIRE)!=0U);
             const bool accepted=owned && !dsiStopAttempted && dsiBacklight.request(value);
             if(accepted) {
                 dsiBacklight.applied=level12;

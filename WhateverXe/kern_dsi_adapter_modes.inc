@@ -357,7 +357,31 @@ uint32_t XE::wrapDSISetDetailedTimings(IOService *fb,OSArray *array) {
 uint32_t XE::wrapDSIValidateMode(IOService *fb,int32_t mode,const void **description,const void **timing) {
     recordDSIClient(fb,2,static_cast<uint32_t>(mode),UINT32_MAX);
     const auto result=[&]() -> uint32_t {
-        if(!dsiModeTarget(fb))return FunctionCast(wrapDSIValidateMode,callbackXE->orgDSIMode[1])(fb,mode,description,timing);
+        if(!dsiModeTarget(fb)) {
+#ifdef KERNEL
+            const void *localTiming=nullptr;
+            const void **timingOut=timing ? timing : &localTiming;
+            const auto r=FunctionCast(wrapDSIValidateMode,callbackXE->orgDSIMode[1])(fb,mode,description,timingOut);
+            if(!r && *timingOut && callbackXE->adlnOutputWiring.dsi && fb &&
+               fb->getMetaClass()->getClassSize()>=0x4B90 && Display13FBMemory::field<uint32_t>(fb,0x1DC)>0) {
+                const auto *t=static_cast<const XELP::DSI::AppleAdapter::Timing *>(*timingOut);
+                const uint32_t maxKHz=__atomic_load_n(&display13FBPower.clock.maxKHz,__ATOMIC_RELAXED);
+                const uint64_t maxHz=maxKHz ? uint64_t(maxKHz)*1000ULL : 652800000ULL;
+                if(t->pixelClock>maxHz) {
+                    static uint32_t rejCount=0;
+                    uint64_t rej[] {1,__sync_add_and_fetch(&rejCount,1),t->pixelClock,maxHz,
+                        t->horizontalActive,t->verticalActive,2};
+                    IORegistryEntry::getRegistryRoot()->setProperty("WEXExtTimingRejected",rej,sizeof(rej));
+                    if(description)*description=nullptr;
+                    if(timing)*timing=nullptr;
+                    return kIOReturnUnsupported;
+                }
+            }
+            return r;
+#else
+            return FunctionCast(wrapDSIValidateMode,callbackXE->orgDSIMode[1])(fb,mode,description,timing);
+#endif
+        }
         if(description)*description=nullptr;if(timing)*timing=nullptr;
         DSIModeScope scope(fb);if(!scope.lock || !dsiModeCoherent(fb))return kIOReturnNotReady;
         const auto selected=dsiPresentation(mode);if(!selected)return kIOReturnBadArgument;
@@ -411,6 +435,22 @@ uint32_t XE::wrapDSIPixelInfo(IOService *fb,int32_t mode,int32_t depth,int32_t a
 
 // Observe native mode admission separately from the later published mode list.
 uint32_t XE::wrapDSIValidateDetailed(IOService *fb,void *raw,uint64_t size) {
+#ifdef KERNEL
+    if(!dsiModeTarget(fb) && raw && (size==204 || size==160) && callbackXE->adlnOutputWiring.dsi &&
+       fb && fb->getMetaClass()->getClassSize()>=0x4B90 && Display13FBMemory::field<uint32_t>(fb,0x1DC)>0) {
+        const auto *t=reinterpret_cast<const XELP::DSI::AppleAdapter::Timing *>(
+            reinterpret_cast<const uint8_t *>(raw)+(size==204 ? 44 : 0));
+        const uint32_t maxKHz=__atomic_load_n(&display13FBPower.clock.maxKHz,__ATOMIC_RELAXED);
+        const uint64_t maxHz=maxKHz ? uint64_t(maxKHz)*1000ULL : 652800000ULL;
+        if(t->pixelClock>maxHz) {
+            static uint32_t rejCount=0;
+            uint64_t rej[] {1,__sync_add_and_fetch(&rejCount,1),t->pixelClock,maxHz,
+                t->horizontalActive,t->verticalActive,1};
+            IORegistryEntry::getRegistryRoot()->setProperty("WEXExtTimingRejected",rej,sizeof(rej));
+            return kIOReturnUnsupported;
+        }
+    }
+#endif
     uint64_t record[60] {};const bool observe=dsiModeTarget(fb) && raw && size==204;
     if(observe)memcpy(record+8,raw,204);
     const auto result=FunctionCast(wrapDSIValidateDetailed,callbackXE->orgDSIDetailedValidation)(fb,raw,size);
@@ -429,6 +469,21 @@ uint32_t XE::wrapDSIValidateDetailed(IOService *fb,void *raw,uint64_t size) {
 }
 
 bool XE::wrapDSIValidateSource(IOService *fb,void *raw) {
+#ifdef KERNEL
+    if(!dsiModeTarget(fb) && raw && callbackXE->adlnOutputWiring.dsi &&
+       fb && fb->getMetaClass()->getClassSize()>=0x4B90 && Display13FBMemory::field<uint32_t>(fb,0x1DC)>0) {
+        const auto *t=static_cast<const XELP::DSI::AppleAdapter::Timing *>(raw);
+        const uint32_t maxKHz=__atomic_load_n(&display13FBPower.clock.maxKHz,__ATOMIC_RELAXED);
+        const uint64_t maxHz=maxKHz ? uint64_t(maxKHz)*1000ULL : 652800000ULL;
+        if(t->pixelClock>maxHz) {
+            static uint32_t rejCount=0;
+            uint64_t rej[] {1,__sync_add_and_fetch(&rejCount,1),t->pixelClock,maxHz,
+                t->horizontalActive,t->verticalActive,3};
+            IORegistryEntry::getRegistryRoot()->setProperty("WEXExtTimingRejected",rej,sizeof(rej));
+            return false;
+        }
+    }
+#endif
     const auto result=FunctionCast(wrapDSIValidateSource,callbackXE->orgDSISourceValidation)(fb,raw);
     if(dsiModeTarget(fb) && raw) {
         static uint32_t sequence=0;uint64_t record[25] {1,__sync_add_and_fetch(&sequence,1),result,

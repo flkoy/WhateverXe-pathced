@@ -32,9 +32,13 @@ uint32_t XE::wrapDisplay13SetPowerState(IOService *fb,uint32_t state) {
 #ifdef KERNEL
                 if(callbackXE->dsiProfile.dualLink && callbackXE->dsiProfile.commandMode &&
                    callbackXE->dsiProfile.dcsBacklight && state<=2 && dsiModeTarget(fb)) {
-                    auto controller=Display13FBMemory::field<IOService *>(fb,0x1D0);
-                    auto path=Display13FBMemory::singlePath<OSObject *>(fb);
-                    auto &power=callbackXE->dsiRuntimePower;
+                    // For dual-link command-mode DCS 0-nit display sleep, Pipe A, DSI0/1,
+                    // DPLL1, and Pipe A VBlank stay live in hardware — only OLED brightness
+                    // is blanked to 0x0000. Keep fb+0x4284 == 2 and dsiRuntimePower.sleeping == false
+                    // (and omit WillPowerOff/DidPowerOn) so any in-flight or stray WindowServer
+                    // flip transaction retires cleanly on the next 60 Hz VBlank instead of
+                    // stalling IOAccelDisplayPipe in [Waiting: SurfaceID: 3] and deadlocking
+                    // IOGraphicsSystem (wait_for_queue_idle) on watchdog restart.
                     auto &c=display13FBPower;
                     __atomic_fetch_add(&wexDSIDCSDiag[12],1U,__ATOMIC_RELAXED);
                     __atomic_store_n(&wexDSIDCSDiag[15],state,__ATOMIC_RELAXED);
@@ -45,89 +49,44 @@ uint32_t XE::wrapDisplay13SetPowerState(IOService *fb,uint32_t state) {
                         }
                         if(state==1)__atomic_fetch_add(&wexDSIDCSDiag[16],1U,__ATOMIC_RELAXED);
                         else __atomic_fetch_add(&wexDSIDCSDiag[17],1U,__ATOMIC_RELAXED);
-                        if(!power.sleeping && !callbackXE->dsiPowerOffNotified && callbackXE->display13FramebufferEvent) {
-                            IORecursiveLockUnlock(scope.lock);scope.lock=nullptr;
-                            callbackXE->dsiPowerOffNotified=true;
-                            ++callbackXE->dsiPowerOffEvents;
-                            const auto event=reinterpret_cast<uint32_t (*)(IOService *,int,void *)>(callbackXE->display13FramebufferEvent);
-                            const auto status=event(fb,7,nullptr);
-                            uint32_t notice[]={1,7,status,callbackXE->dsiPowerOffEvents,callbackXE->dsiPowerOnEvents};
-                            IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIPowerNotifications",notice,sizeof(notice));
-                            if(status!=kIOReturnSuccess)return status;
-                            scope.lock=Display13FBMemory::field<IORecursiveLock *>(fb,0x4220);
-                            if(!scope.lock)return kIOReturnNotReady;
-                            IORecursiveLockLock(scope.lock);
-                            if(!dsiModeTarget(fb) || Display13FBMemory::singlePath<OSObject *>(fb)!=path ||
-                               Display13FBMemory::field<IOService *>(fb,0x1D0)!=controller)return kIOReturnNotReady;
-                        }
-                        // Drain any in-flight native writer before transitioning power.sleeping and fb+0x4284.
+                        const bool wasBlanked=__atomic_exchange_n(&wexDSIDCSBlanked,1U,__ATOMIC_ACQ_REL)!=0U;
                         IOMemoryMap *sendMap=nullptr;
-                        bool needBlank=false;
-                        if(c.lock) {
-                            for(int wait=0;wait<25;++wait) {
+                        if(!wasBlanked) {
+                            __atomic_fetch_add(&wexDSIDCSDiag[13],1U,__ATOMIC_RELAXED);
+                            if(c.lock) {
                                 IOLockLock(c.lock);
-                                const bool drained=(c.dsiNativeWriters==0);
-                                if(drained || wait==24) {
-                                    if(!power.sleeping) {
-                                        power.sleeping=true;
-                                        needBlank=true;
-                                        __atomic_fetch_add(&wexDSIDCSDiag[13],1U,__ATOMIC_RELAXED);
-                                        if(c.engineEnabled && !c.bridge.state.suspended && c.map &&
-                                           c.map->getVirtualAddress() && c.map->getLength()==0x1000000) {
-                                            sendMap=c.map;
-                                            sendMap->retain();
-                                        }
-                                    }
-                                    IOLockUnlock(c.lock);
-                                    break;
+                                if(c.engineEnabled && !c.bridge.state.suspended && c.map &&
+                                   c.map->getVirtualAddress() && c.map->getLength()==0x1000000) {
+                                    sendMap=c.map;
+                                    sendMap->retain();
                                 }
                                 IOLockUnlock(c.lock);
-                                __atomic_fetch_add(&wexDSIDCSDiag[22],1U,__ATOMIC_RELAXED);
-                                IORecursiveLockUnlock(scope.lock);scope.lock=nullptr;
-                                IOSleep(2);
-                                scope.lock=Display13FBMemory::field<IORecursiveLock *>(fb,0x4220);
-                                if(!scope.lock)return kIOReturnNotReady;
-                                IORecursiveLockLock(scope.lock);
-                                if(!dsiModeTarget(fb) || Display13FBMemory::singlePath<OSObject *>(fb)!=path ||
-                                   Display13FBMemory::field<IOService *>(fb,0x1D0)!=controller)return kIOReturnNotReady;
                             }
-                        } else if(!power.sleeping) {
-                            power.sleeping=true;
-                            needBlank=true;
-                            __atomic_fetch_add(&wexDSIDCSDiag[13],1U,__ATOMIC_RELAXED);
                         }
-                        *reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(fb)+0x4284)=state;
-                        // Release FB mutex before DCS LP wait/write so other threads never stall on fb+0x4220.
+                        // Release FB mutex before DCS LP wait/write so flips never stall on fb+0x4220.
                         IORecursiveLockUnlock(scope.lock);scope.lock=nullptr;
-                        if(needBlank && sendMap) {
+                        if(sendMap) {
                             dsiSendDualLinkDCS51(reinterpret_cast<volatile uint8_t *>(sendMap->getVirtualAddress()),0x0000U,2000);
-                            sendMap->release();
-                        } else if(sendMap) {
                             sendMap->release();
                         }
                         callbackXE->publishDSIBacklight();
                         return kIOReturnSuccess;
                     } else {
-                        bool wasSleeping=false;
+                        const bool wasBlanked=__atomic_exchange_n(&wexDSIDCSBlanked,0U,__ATOMIC_ACQ_REL)!=0U;
+                        *reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(fb)+0x4284)=2;
                         IOMemoryMap *sendMap=nullptr;
-                        if(c.lock) {
+                        if(wasBlanked && c.lock) {
                             IOLockLock(c.lock);
-                            wasSleeping=power.sleeping;
-                            power.sleeping=false;
-                            if(wasSleeping && c.engineEnabled && !c.bridge.state.suspended && c.map &&
+                            if(c.engineEnabled && !c.bridge.state.suspended && c.map &&
                                c.map->getVirtualAddress() && c.map->getLength()==0x1000000) {
                                 sendMap=c.map;
                                 sendMap->retain();
                             }
                             IOLockUnlock(c.lock);
-                        } else {
-                            wasSleeping=power.sleeping;
-                            power.sleeping=false;
                         }
-                        *reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(fb)+0x4284)=2;
                         // Release FB mutex before DCS LP restore.
                         IORecursiveLockUnlock(scope.lock);scope.lock=nullptr;
-                        if(wasSleeping) {
+                        if(wasBlanked) {
                             __atomic_fetch_add(&wexDSIDCSDiag[14],1U,__ATOMIC_RELAXED);
                             const uint32_t saved=__atomic_load_n(&wexDSIDCSUserLevel12,__ATOMIC_ACQUIRE);
                             const uint32_t restore=(saved>=0x0040U && saved<=0x0FFFU)?saved:0x0800U;

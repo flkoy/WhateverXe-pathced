@@ -297,8 +297,7 @@ bool XE::switchDSINativeSurface() {
         const auto cursorDDB=Display13DBUF::hardwareRaw(c.dbuf,0,c.dbuf.pipe[0].cursor);
         const auto range=Display13DBUF::decode(ddb);const auto ipc=io.read(0x45004);
         const bool wm0Only=Display13FBMemory::field<uint8_t>(c.controller,0x1B0B)!=0;
-        const auto wmLatency=(c.bootDSI.dualLink() && c.bootDSI.command && c.bootDSI.afeKHz>dsiProfile.mode.clockKHz) ?
-            Display13WM::scaleLatency(c.latency,c.bootDSI.afeKHz,dsiProfile.mode.clockKHz) : c.latency;
+        const auto &wmLatency=c.latency;
         auto wm=Display13WM::plan(dsiProfile.mode.width,dsiProfile.mode.htotal(),uint64_t(dsiProfile.mode.clockKHz)*1000,
             Display13DBUF::valid(range)?range.end-range.start:0,wmLatency,
             (ipc&8) || Display13FBMemory::field<uint8_t>(c.controller,0x1B4C),true,dsiProfile.mode.height);

@@ -398,6 +398,11 @@ void XE::wrapTGLRecovery(void *channel) {
 		__atomic_store_n(&q[15],1,__ATOMIC_RELEASE);
 	}
 	__atomic_fetch_add(&tglRecoveryReturns,1,__ATOMIC_RELEASE);
+#ifdef KERNEL
+	IOLog("WEX-HANG recovery n=%u eng=%u idx=%u resetOK=%u stamp=%u target=%x obs=%x fail=%u->%u\n",
+		n+1,result.engine,result.index,result.resetOK,static_cast<unsigned>(result.stamp),
+		result.targetStamp,result.observedStamp,result.failuresBefore,result.failuresAfter);
+#endif
 }
 
 // Native reset has already asserted its domain and saved the context here.
@@ -779,6 +784,21 @@ bool tglSemaphoreSerialize(void *,void *,OSSerialize *serializer) {
  uint32_t out[19] {1};
  for(unsigned e=0;e<6;++e) for(unsigned i=0;i<3;++i)
   out[1+e*3+i]=__atomic_load_n(&tglSemaphoreCounters[e][i],__ATOMIC_RELAXED);
+ auto data=OSData::withBytes(out,sizeof(out));if(!data)return false;
+ const bool ok=data->serialize(serializer);data->release();return ok;
+}
+uint32_t wexDSISemPollBlocked[8] {1}; // schema, total, eng0..5
+bool tglDisableSemaphoreWaitPoll(void *ring,int) {
+ __atomic_fetch_add(&wexDSISemPollBlocked[1],1U,__ATOMIC_RELAXED);
+ if (ring) {
+  const unsigned engine=static_cast<const uint8_t *>(ring)[0x40];
+  if (engine<6) __atomic_fetch_add(&wexDSISemPollBlocked[2+engine],1U,__ATOMIC_RELAXED);
+ }
+ return false;
+}
+bool wexDSISemPollSerialize(void *,void *,OSSerialize *serializer) {
+ uint32_t out[8] {1};
+ for(unsigned i=1;i<8;++i) out[i]=__atomic_load_n(&wexDSISemPollBlocked[i],__ATOMIC_RELAXED);
  auto data=OSData::withBytes(out,sizeof(out));if(!data)return false;
  const bool ok=data->serialize(serializer);data->release();return ok;
 }
@@ -2639,12 +2659,14 @@ static TGLFaultRecord tglFault[5];
 // Gen12 PAT/MOCS display-coherency configuration + flip/FBC/DCS backlight counters.
 static uint32_t wexDSIPatRecord[24] {1};
 static uint32_t wexDSIFlipDiag[16] {1};
-static uint32_t wexDSIDCSDiag[24] {2};
+static uint32_t wexDSIDCSDiag[24] {3};
 #ifdef KERNEL
 static uint32_t wexDSIDCSHwLock {0};
 static uint32_t wexDSIDCSLastSent {UINT32_MAX};
 static uint32_t wexDSIDCSUserLevel12 {0x0800U};
 static uint64_t wexDSIDCSLastSendNs {0};
+static uint32_t wexDSIDCSBlanked {0};
+static uint32_t wexDSIPW2PruneDone {0};
 static bool dsiSendDualLinkDCS51(volatile uint8_t *base, uint32_t level12, int maxWaitLoops = 1500) {
  if(!base || level12>0x0FFFU)return false;
  // Verify Pipe A power well and both DSI0/DSI1 transcoders are live before touching TX FIFO.
@@ -2750,8 +2772,9 @@ static void dsiConfigureCoherency(uint8_t *owner,unsigned client,bool dualDSI) {
  const auto mocs1=*reinterpret_cast<volatile uint32_t *>(b+0x4004);
  if(pat0!=3U || pat1!=0U || mocs1!=0x50U)return;
  // Gen12 PAT0..7: keep PAT0=WB(3) for private GPU buffers and PAT1=UC(0);
- // configure PAT2..7 to WT(2)/UC(0) so displayable scanout writes reach DRAM.
- static constexpr uint32_t desiredPAT[8] {3U,0U,2U,0U,2U,2U,2U,0U};
+ // configure PAT2..7 to WT(2) so displayable scanout writes reach DRAM while
+ // GPU reads (e.g. BCS command buffers) still snoop CPU LLC instead of UC-bypassing it.
+ static constexpr uint32_t desiredPAT[8] {3U,0U,2U,2U,2U,2U,2U,2U};
  for(unsigned i=2;i<8;++i) {
   auto reg=reinterpret_cast<volatile uint32_t *>(b+0x4800+4*i);
   if(*reg!=desiredPAT[i]) {
@@ -5479,6 +5502,65 @@ struct Display13FBClockIO {
 	}
 	void delayUs(unsigned us) {if(us>=1000)IOSleep(us/1000);else IODelay(us);}
 };
+#ifdef KERNEL
+static uint64_t wexDSICrawlReceipt[11] {1};
+static __attribute__((noinline)) bool adlnCrawlDualDSIClockLocked(void *controller,bool dualDSICmdMode,
+	uint64_t targetHz,uint32_t source,bool &published,Display13Clock::Change *outChange=nullptr) {
+	published=false;
+	auto &c=display13FBPower;
+	if(!dualDSICmdMode || !controller || controller!=c.controller ||
+	   !c.bridge.begun || c.bridge.state.faulted || c.clockFaulted ||
+	   Display13WM::busyPipes(c.pipe) || c.dbuf.updating ||
+	   !c.map || !c.map->getVirtualAddress() || c.map->getLength()!=0x1000000)return false;
+	const auto wells=*reinterpret_cast<volatile uint32_t *>(c.map->getVirtualAddress()+Display13Power::Driver);
+	if(wells==UINT32_MAX || (wells&3U)!=3U)return false;
+	Display13FBClockIO io {c.map};
+	const auto variant=display13ClockVariant();
+	const auto clock=Display13Clock::read(io,variant);
+	if(clock.status!=Display13Clock::Status::Complete)return false;
+	const uint64_t wantHz=targetHz ? targetHz : clock.nativeMaxHz();
+	if(!wantHz || wantHz<=clock.nativeHz())return false;
+	uint32_t ratio=0,divisor=0,control=0;
+	if(!Display13Clock::plan(clock.refKHz,wantHz,ratio,divisor,control,variant) ||
+	   divisor!=clock.divider)return false;
+	++wexDSICrawlReceipt[1];
+	const auto crawled=Display13Clock::set(io,wantHz,{true,true,1U},variant);
+	wexDSICrawlReceipt[3]=static_cast<uint32_t>(crawled.status);
+	wexDSICrawlReceipt[4]=crawled.before.cdclkKHz;
+	wexDSICrawlReceipt[5]=crawled.after.cdclkKHz;
+	wexDSICrawlReceipt[6]=crawled.writes;
+	wexDSICrawlReceipt[7]=crawled.delayUs;
+	wexDSICrawlReceipt[8]=crawled.mailboxReply;
+	wexDSICrawlReceipt[9]=crawled.mailboxStatus;
+	wexDSICrawlReceipt[10]=source;
+	if(outChange)*outChange=crawled;
+	bool ok=false;
+	if(crawled.status==Display13Clock::ChangeStatus::Complete) {
+		++wexDSICrawlReceipt[2];
+		c.clock=crawled.after;
+		c.clockStopped=false;
+		c.resumeClockHz=crawled.after.nativeHz();
+		*reinterpret_cast<uint64_t *>(reinterpret_cast<uint8_t *>(controller)+0xE98)=crawled.after.nativeHz();
+		*reinterpret_cast<uint64_t *>(reinterpret_cast<uint8_t *>(controller)+0xEA0)=crawled.after.nativeHz();
+		if(c.pipe[0].watermarkClockHz==clock.nativeHz())
+			c.pipe[0].watermarkClockHz=crawled.after.nativeHz();
+		ok=true;
+	} else if(crawled.clockRegistersWritten) {
+		adlnFault(c.clockFaulted,__LINE__);
+	}
+	published=true;
+	return ok;
+}
+static __attribute__((noinline)) void adlnPublishDualDSICrawlReceipt() {
+	auto &c=display13FBPower;
+	if(!c.lock)return;
+	uint64_t snap[11] {};
+	IOLockLock(c.lock);
+	memcpy(snap,wexDSICrawlReceipt,sizeof(snap));
+	IOLockUnlock(c.lock);
+	IORegistryEntry::getRegistryRoot()->setProperty("WEXDSICDClkCrawl",snap,sizeof(snap));
+}
+#endif
 // Owner IOLock is held; never retain the IRQ simple lock across a mailbox
 // wait. Mask the master, block new native handlers, then let a prior handler
 // finish. Pending statuses are retained for restoration at the bypass clock.
@@ -7242,8 +7324,22 @@ uint32_t XE::wrapDisplay13TCMode(OSObject *port,uint32_t wanted) {
     const auto result=wanted?mode.connect(io,owner,object,ddi,wanted):mode.disconnect(io,owner,object,ddi);
     const bool done=result.status==Display13TC::Status::Complete;
     if(!wanted && done){c.tcSignalReady[tc]=false;c.tcDPLink[tc]={};OSSafeReleaseNULL(c.tcObject[tc]);}
+#ifdef KERNEL
+    // On Dual-Link Command-Mode DSI, boot retains firmware's 307.2 MHz CDCLK for
+    // idle battery efficiency, while native FB1 modeset requires max CDCLK (652.8 MHz)
+    // and rejects CDCLK changes on non-internal framebuffers. Perform Display 13's
+    // glitchless same-divider (div=2) live PLL crawl right when a Type-C DP Alt Mode
+    // link connects, before FB1 enters hwSetMode.
+    bool crawledClock=false;
+    if(wanted && done)adlnCrawlDualDSIClockLocked(c.controller,
+        self->adlnOutputWiring.dsi && self->dsiProfile.dualLink && self->dsiProfile.commandMode,
+        0,2,crawledClock);
+#endif
     uint32_t record[]={2,ddi,wanted,uint32_t(result.status),uint32_t(result.phy.status),uint32_t(result.power.status),uint32_t(mode.phase),mode.disconnectPending,mode.lanes.mask,mode.lanes.pin};
     IOLockUnlock(c.lock);auto root=IORegistryEntry::getRegistryRoot();
+#ifdef KERNEL
+    if(crawledClock)adlnPublishDualDSICrawlReceipt();
+#endif
     root->setProperty("WEXDisplay13TCMode",record,sizeof(record));
     char modeKey[40];snprintf(modeKey,sizeof(modeKey),"WEXDisplay13TCMode%u",ddi);root->setProperty(modeKey,record,sizeof(record));
     // Keep the initiating power-domain result; subsequent native getPG errors
@@ -9043,18 +9139,17 @@ bool XE::wrapDisplay13FramebufferStart(IOService *that,IOService *provider) {
 		features->setObject("ThreadingMode",mode) && features->setObject("YTiling",yTiling);
 #ifdef KERNEL
 	if(featuresSelected && board.dsi && s->dsiProfile.dualLink && s->dsiProfile.commandMode) {
-		// Dual-link command-mode VESA-DSC bursts faster than nominal 60Hz pixel rate
-		// and does not support async flips or UEFI-disabled IPC throttling. Keep WM0+SAGV
-		// active, disable higher C-state WM levels, IPC, ASFU, and 30s DBUF shrink.
+		// Dual-link command-mode VESA-DSC does not support async flips or UEFI-disabled
+		// IPC throttling, and should avoid 30s DBUF shrink. Keep higher C-state WM levels
+		// (WM1..WM5) enabled so Alder Lake-U LPDDR5 can enter deep Package C-states (PC3..PC10).
 		auto zero=OSNumber::withNumber(0ULL,32);
-		auto one=OSNumber::withNumber(1ULL,32);
-		featuresSelected=zero && one &&
+		featuresSelected=zero &&
 			features->setObject("IPCEnable",zero) &&
-			features->setObject("DisableHigherWMLevels",one) &&
+			features->setObject("DisableHigherWMLevels",zero) &&
 			features->setObject("ASFU",zero) &&
 			features->setObject("OptimizeForTTNFAftersec",zero);
-		OSSafeReleaseNULL(one);OSSafeReleaseNULL(zero);
-		IOLog("WEX-DSI dual-link cmd FeatureControl applied ok=%u\n",featuresSelected);
+		OSSafeReleaseNULL(zero);
+		IOLog("WEX-DSI dual-link cmd FeatureControl applied ok=%u (WM1..WM5 enabled)\n",featuresSelected);
 	}
 #endif
 	featuresSelected=featuresSelected &&
@@ -9907,6 +10002,9 @@ void XE::adlnSetDualClock(IOService *controller,uint64_t nativeHz) {
     IOService *frames[3] {};IORecursiveLock *mutexes[3] {};bool locked[3] {};
     IOWorkLoop *loop=nullptr,*acquired=nullptr;uint32_t active=0;
     uint64_t evidence[28] {1,nativeHz};
+#ifdef KERNEL
+    bool crawledClock=false;
+#endif
     IOLockLock(c.lock);
     const bool valid=callbackXE->display13FBClockSetHookReady && controller==c.controller && c.map && c.bridge.begun &&
         !c.bridge.state.faulted && !c.clockFaulted && !c.watermarkFaulted &&
@@ -9918,12 +10016,25 @@ void XE::adlnSetDualClock(IOService *controller,uint64_t nativeHz) {
     // No synthetic unchanged success, gate or peer-lock dependency is added.
     if(valid && current.status==Display13Clock::Status::Complete && current.nativeHz()==nativeHz)
         result=Display13Clock::set(clockIO,nativeHz,{false,false,0},display13ClockVariant());
+#ifdef KERNEL
+    else if(valid && current.status==Display13Clock::Status::Complete && nativeHz>current.nativeHz() &&
+            adlnCrawlDualDSIClockLocked(controller,
+                callbackXE->adlnOutputWiring.dsi && callbackXE->dsiProfile.dualLink && callbackXE->dsiProfile.commandMode,
+                nativeHz,4,crawledClock,&result)) {
+        // Dual-link Command-Mode DSI same-divider live PLL crawl completed.
+    }
+#endif
     else {
         auto measure=[&](uint32_t &mask) {
             Display13FBPowerIO io {c.map};const auto wells=io.read(Display13Power::Driver);mask=0;
             if(wells==UINT32_MAX || (wells&3)!=3 || !c.bridge.state.refs[0] || (wells&(1U<<16)))return false;
             for(unsigned p=0;p<3;++p)if(Display13FBIRQ::powered(wells,p)) {
-                const auto trans=io.read(0x60400+0x1000*p),conf=io.read(0x70008+0x1000*p);
+                const auto trans=io.read(0x60400+0x1000*p);
+#ifdef KERNEL
+                const auto conf=(p==0 && c.transcoders.dsi(0)) ? Display13Transcoder::control(io,0,c.transcoders) : io.read(0x70008+0x1000*p);
+#else
+                const auto conf=io.read(0x70008+0x1000*p);
+#endif
                 if(trans==UINT32_MAX || conf==UINT32_MAX)return false;
                 if((trans|conf)&Display13FBIRQ::Enable)mask|=1U<<p;
             }
@@ -10022,6 +10133,9 @@ void XE::adlnSetDualClock(IOService *controller,uint64_t nativeHz) {
     for(unsigned p=3;p--;)if(locked[p])IORecursiveLockUnlock(mutexes[p]);
     for(auto fb:frames)if(fb)fb->release();
     if(acquired)reinterpret_cast<void (*)(IOWorkLoop *)>(callbackXE->adlnWorkLoopOpen)(acquired);
+#ifdef KERNEL
+    if(crawledClock)adlnPublishDualDSICrawlReceipt();
+#endif
     auto root=IORegistryEntry::getRegistryRoot();
     root->setProperty("N97FBClockWMAll",evidence,sizeof(evidence));
     if(result.status!=Display13Clock::ChangeStatus::Complete && !root->getProperty("N97FBClockWMAllFirstFailure"))
@@ -10034,23 +10148,50 @@ void XE::wrapAlderLakeNClockDisable(IOService *controller) {
 	Display13Clock::Change result;IOLockLock(c.lock);
 	if(callbackXE->display13FBLifecycleHooksReady && controller==c.controller && c.bridge.begun &&
 		!c.bridge.state.faulted && !c.clockFaulted && !Display13WM::busyPipes(c.pipe) && !c.dbuf.updating) {
-		Display13FBClockGuard guard;
-		if(adlnBeginClockGuard(guard)) {
-			Display13FBClockIO io {c.map};result=Display13Clock::stop(io,{true,false,0},display13ClockVariant());
-			if(result.status==Display13Clock::ChangeStatus::Complete) {
-				if(result.before.nativeHz())c.resumeClockHz=result.before.nativeHz();
-				c.clock=result.after;c.clockStopped=true;adlnInvalidateWM();
-				*reinterpret_cast<uint64_t *>(reinterpret_cast<uint8_t *>(controller)+0xE98)=0;
+#ifdef KERNEL
+		bool keepLiveDSI=false;
+		if(callbackXE->adlnOutputWiring.dsi && callbackXE->dsiProfile.dualLink && callbackXE->dsiProfile.commandMode && c.map) {
+			Display13FBPowerIO powerIO {c.map};
+			const auto dsiConf=Display13Transcoder::control(powerIO,0,c.transcoders);
+			if(dsiConf!=UINT32_MAX && (dsiConf&Display13FBIRQ::Enable)) {
+				// Dual-link Command-Mode DSI keeps its live firmware link across
+				// modesets and Stage 2 0-nit sleep. Keep CDCLK running instead of
+				// letting adlnBeginClockGuard fail on active DSI0 and permanently
+				// poison c.clockFaulted.
+				Display13FBClockIO io {c.map};
+				result.before=Display13Clock::read(io,display13ClockVariant());
+				result.after=result.before;
+				if(result.before.status==Display13Clock::Status::Complete) {
+					result.status=Display13Clock::ChangeStatus::Complete;
+					keepLiveDSI=true;
+				}
 			}
-			adlnEndClockGuard(guard,result.status==Display13Clock::ChangeStatus::Complete || !result.writes);
-		} else result.status=Display13Clock::ChangeStatus::ActiveDividerChange;
+		}
+		if(!keepLiveDSI)
+#endif
+		{
+			Display13FBClockGuard guard;
+			if(adlnBeginClockGuard(guard)) {
+				Display13FBClockIO io {c.map};result=Display13Clock::stop(io,{true,false,0},display13ClockVariant());
+				if(result.status==Display13Clock::ChangeStatus::Complete) {
+					if(result.before.nativeHz())c.resumeClockHz=result.before.nativeHz();
+					c.clock=result.after;c.clockStopped=true;adlnInvalidateWM();
+					*reinterpret_cast<uint64_t *>(reinterpret_cast<uint8_t *>(controller)+0xE98)=0;
+				}
+				adlnEndClockGuard(guard,result.status==Display13Clock::ChangeStatus::Complete || !result.writes);
+			} else result.status=Display13Clock::ChangeStatus::ActiveDividerChange;
+		}
 	}
 	if(result.status!=Display13Clock::ChangeStatus::Complete)adlnFault(c.clockFaulted,__LINE__);
 	IOLockUnlock(c.lock);IORegistryEntry::getRegistryRoot()->setProperty("N97FBClockStop",&result,sizeof(result));
 }
 uint64_t XE::wrapAlderLakeNClockCalculate(IOService *controller,uint64_t minimumHz) {
 	auto &c=display13FBPower;if(!c.lock)return 0;
-	uint64_t selected=0,record[5] {};IOLockLock(c.lock);
+	uint64_t selected=0,record[5] {};
+#ifdef KERNEL
+	bool crawledClock=false;
+#endif
+	IOLockLock(c.lock);
 	if(callbackXE->display13FBLifecycleHooksReady && callbackXE->adlnHasExternalDisplay && controller==c.controller &&
 		c.bridge.begun && !c.bridge.state.faulted && !c.clockFaulted) {
 		Display13FBClockIO io {c.map};const auto clock=Display13Clock::read(io,display13ClockVariant());
@@ -10058,12 +10199,22 @@ uint64_t XE::wrapAlderLakeNClockCalculate(IOService *controller,uint64_t minimum
 			const bool external=reinterpret_cast<bool (*)(IOService *)>(callbackXE->adlnHasExternalDisplay)(controller);
 			selected=Display13Clock::select(clock.refKHz,minimumHz,external,display13ClockVariant());
 			record[3]=external;record[4]=clock.refKHz;
+#ifdef KERNEL
+			if(selected && selected>clock.nativeHz())
+				adlnCrawlDualDSIClockLocked(controller,
+					callbackXE->adlnOutputWiring.dsi && callbackXE->dsiProfile.dualLink && callbackXE->dsiProfile.commandMode,
+					selected,1,crawledClock);
+#endif
 			if(selected)*reinterpret_cast<uint64_t *>(reinterpret_cast<uint8_t *>(controller)+0xEA0)=selected;
 		}
 	}
 	if(!selected)adlnFault(c.clockFaulted,__LINE__);
 	record[0]=1;record[1]=minimumHz;record[2]=selected;
-	IOLockUnlock(c.lock);IORegistryEntry::getRegistryRoot()->setProperty("N97FBClockSelection",record,sizeof(record));return selected;
+	IOLockUnlock(c.lock);
+#ifdef KERNEL
+	if(crawledClock)adlnPublishDualDSICrawlReceipt();
+#endif
+	IORegistryEntry::getRegistryRoot()->setProperty("N97FBClockSelection",record,sizeof(record));return selected;
 }
 
 uint32_t XE::adlnMailbox(IOService *controller,uint32_t command,uint32_t data,unsigned kind,bool sleep) {
@@ -10174,13 +10325,9 @@ void XE::adlnWMSetup(OSObject *plane,OSObject *path,bool cursor) {
 			// path frequency and downscale behavior rather than assuming FHD Hz.
 			auto adjust=reinterpret_cast<uint64_t (*)(void *,void *,void *,bool,void *)>(callbackXE->adlnAdjustPixelClock);
 			const auto pixel=adjust(c.controller,fb,path,cursor,nullptr);
-#ifdef KERNEL
-			const auto wmLatency=(pipe==0 && c.transcoders.dsi(0) && c.transcoders.dsiDualLink && c.bootDSI.command &&
-				c.bootDSI.afeKHz>callbackXE->dsiProfile.mode.clockKHz) ?
-				Display13WM::scaleLatency(c.latency,c.bootDSI.afeKHz,callbackXE->dsiProfile.mode.clockKHz) : c.latency;
-#else
+			// Use exact PCODE latencies for Pipe A so both Primary (984 blocks) and Cursor
+			// (40 blocks) fit all WM0..WM5 levels (168 us = 35/40 cursor blocks) for PC8/PC10.
 			const auto &wmLatency=c.latency;
-#endif
 			p=Display13WM::plan(width,htotal,pixel,range.end-range.start,wmLatency,(ipc&8) || Display13FBMemory::field<uint8_t>(c.controller,0x1B4C),yTiled,cursor ? width : ((Display13FBMemory::field<uint32_t>(plane,0x11C)>>16)&0x1FFF)+1);
 			if(p.status==Display13WM::Status::Complete) {
 				auto object=reinterpret_cast<uint8_t *>(plane);
@@ -13267,6 +13414,16 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
             IORegistryEntry::getRegistryRoot()->setProperty("TGLSemaphoreTLBReady",semaphoreTLBOK);
             if(auto live=OSSerializer::forTarget(nullptr,tglSemaphoreSerialize)) {
              IORegistryEntry::getRegistryRoot()->setProperty("TGLSemaphoreTLBLive",live);live->release();
+            }
+            bool semPollDisabled=false;
+            if(semaphoreTLBOK) {
+             KernelPatcher::RouteRequest disablePoll[] {{semCanUse,tglDisableSemaphoreWaitPoll}};
+             semPollDisabled=patcher.routeMultiple(index,disablePoll,arrsize(disablePoll),address,size);
+             patcher.clearError();
+            }
+            IORegistryEntry::getRegistryRoot()->setProperty("WEXDSISemPollDisabled",semPollDisabled);
+            if(auto live=OSSerializer::forTarget(nullptr,wexDSISemPollSerialize)) {
+             IORegistryEntry::getRegistryRoot()->setProperty("WEXDSISemPollBlocked",live);live->release();
             }
 			// r120: failure-path capture only. Native dumpBatchBuffer is a stub;
 			// reuse the native pending resource cache and saved debug registers.
@@ -16758,6 +16915,24 @@ void tglCaptureHangAddress(unsigned slot,uint64_t actualRing,const uint8_t *regs
    }
   }
  }
+#ifdef KERNEL
+ if (regs[0x94]==2) {
+  const uint32_t bbOff=static_cast<uint32_t>((c->q[2]&~3ULL)&0xFFFU);
+  IOLog("WEX-HANG bcs slot=%u st=%llu bb=%llx off=%x pte=%llx stable=%u copied=%u\n",
+      slot,c->q[16],c->q[2],bbOff,c->before[2].pte,c->stable[2],c->copied[2]);
+  if (c->copied[2]>=0x200) {
+   const auto *w=reinterpret_cast<const uint32_t *>(c->bytes[2]);
+   uint32_t endOff=(bbOff+0x5FU)&~0x1FU;
+   if (endOff<0x140U) endOff=0x140U;
+   if (endOff>0x200U) endOff=0x200U;
+   for (uint32_t off=0; off<endOff; off+=32) {
+    const uint32_t d=off/4;
+    IOLog("WEX-HANG bcs +%03x: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+        off,w[d],w[d+1],w[d+2],w[d+3],w[d+4],w[d+5],w[d+6],w[d+7]);
+   }
+  }
+ }
+#endif
  char key[32];snprintf(key,sizeof(key),"TGLHangAddress%u",slot);
  IORegistryEntry::getRegistryRoot()->setProperty(key,c,sizeof(*c));IOFree(c,sizeof(*c));
 }
