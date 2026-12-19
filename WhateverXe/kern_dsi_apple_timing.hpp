@@ -40,7 +40,16 @@ inline bool annotateMode(const Mode &m,ModeInformation &info,bool rotated=false,
     // IOGraphics: valid/safe/default + built-in + native. Acceleration is a
     // separate runtime qualification, never inferred from a fixed mode.
     info.flags|=0x403;
-    if(width==(rotated?m.height:m.width) && height==(rotated?m.width:m.height))info.flags|=0x02000004;
+    // CoreDisplay's isRetinaPanel() checks nominalWidth>=2048 && nominalHeight>=1536
+    // without swapping axes, so 90/270-deg portrait modes on 2560x1600 (1600x2560)
+    // drop out of Retina policy and lose bit 0 (kDisplayModeValidFlag) on 2x HiDPI
+    // modes unless bit 23 (kDisplayModeValidForHiResFlag, 0x00800000) is set in
+    // connect->modesArray. IOFBBuildModeList clones DM.flags from the unrotated
+    // driver mode (FixedModeID) when synthesizing rotated modes, so advertise
+    // kDisplayModeValidForHiResFlag on both native and rotated panel modes.
+    const bool native=(width==(rotated?m.height:m.width) && height==(rotated?m.width:m.height));
+    if(rotated || native)info.flags|=0x00800000U;
+    if(native)info.flags|=0x02000004U;
     else info.flags&=~0x02000004U; // A scaled source is not the native/default mode.
     return true;
 }

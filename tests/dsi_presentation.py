@@ -81,7 +81,9 @@ void compute(void *f,const Timing *t){
  for(unsigned off:{0x430CU,0x4320U,0x4328U})put(f,off,t->horizontalActive);
  for(unsigned off:{0x4310U,0x4324U,0x432CU})put(f,off,t->verticalActive);
  put(f,0x430C,width);put(f,0x4310,height);
- put(f,0x4314,pitch*t->verticalActive);put(f,0x4334,pitch);put(f,0x4338,t->scalerFlags?0x30U:((width!=t->horizontalActive || height!=t->verticalActive)?0x20U:1U));
+ put(f,0x4314,pitch*t->verticalActive);put(f,0x4334,pitch);
+ const bool hw180=(t->scalerFlags&0xF0U) && !(t->scalerFlags&0x10U) && width==t->horizontalActive && height==t->verticalActive;
+ put(f,0x4338,hw180?0x80U:(t->scalerFlags?0x30U:((width!=t->horizontalActive || height!=t->verticalActive)?0x20U:1U)));
  put(path,0xF0,uint64_t(0));put(path,0x100,uint64_t(0));
  for(unsigned off:{0xF8U,0x108U})put(path,off,t->horizontalActive);
  for(unsigned off:{0xFCU,0x10CU})put(path,off,t->verticalActive);
@@ -143,15 +145,17 @@ int main(){
  assert(field<uint32_t>(&fb,0x430C)==2880 && field<Record *>(&fb,0x4340)->bytes==18662400);
  assert(!xe.setDSIPresentation(&fb,9,scaled) && allocations==3 && frees==2);
  assert(!xe.setDSIPresentation(&fb,3,turn) && allocations==4 && frees==3);
- assert(!xe.setDSIPresentation(&fb,4,o.timing) && !o.logical && frees==4 && field<uint32_t>(&fb,0x4338)==1);
+ auto flip180=o.timing;flip180.scalerFlags=0x60;
+ assert(!xe.setDSIPresentation(&fb,12,flip180) && o.logical && field<uint32_t>(&fb,0x4338)==0x10 && allocations==5 && frees==4);
+ assert(!xe.setDSIPresentation(&fb,4,o.timing) && !o.logical && frees==5 && field<uint32_t>(&fb,0x4338)==1);
  failAllocation=true;assert(xe.setDSIPresentation(&fb,5,turn)==kIOReturnNotReady);
- assert(o.activeMode==4 && !o.logical && !o.presentationFault && !o.changingThread && allocations==5 && frees==5);
+ assert(o.activeMode==4 && !o.logical && !o.presentationFault && !o.changingThread && allocations==6 && frees==6);
  assert(field<uint32_t>(&fb,0x4338)==1 && dsiPublishedTarget(&fb) && receiptCopy[10]==1);
  failAllocation=false;
  auto portrait=o.timing;portrait.horizontalScaled=1620;portrait.verticalScaled=2880;
  assert(!xe.setDSIPresentation(&fb,10,portrait) && o.logical);
  assert(field<uint32_t>(&fb,0x4338)==0x20 && field<Record *>(&fb,0x4340)->bytes==18800640);
- assert(!xe.setDSIPresentation(&fb,11,portrait) && allocations==6 && frees==5);
+ assert(!xe.setDSIPresentation(&fb,11,portrait) && allocations==7 && frees==6);
  assert(!xe.setDSIPresentation(&fb,4,o.timing) && !o.logical && allocations==frees);
  // Change depth while a transformed logical buffer is allocated, and return.
  o.requested=turn;assert(!XE::wrapDSISetDisplayMode(&fb,2,1) && observedDepth==1 && o.logical);

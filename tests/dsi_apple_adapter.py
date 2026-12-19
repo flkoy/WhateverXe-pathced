@@ -217,9 +217,10 @@ int main(){
  assert(!XE::wrapDSIValidateMode(fb,static_cast<int32_t>(0x80001001),nullptr,&timing));
  assert(timing==dsiFixedMode.data->getBytesNoCopy());
  assert(XE::wrapDSIValidateMode(fb,static_cast<int32_t>(0x80001000),nullptr,&timing)==kIOReturnBadArgument);
- assert(!XE::wrapDSIGetModes(fb,&mode) && static_cast<uint32_t>(mode)==0x80001001);
+ assert(XE::wrapDSIGetModeCount(fb)==2);int32_t offeredModes[2];
+ assert(!XE::wrapDSIGetModes(fb,offeredModes) && static_cast<uint32_t>(offeredModes[0])==FixedModeID && static_cast<uint32_t>(offeredModes[1])==0x80001001);
  assert(!XE::wrapDSIGetCurrentMode(fb,&current,&depth) && static_cast<uint32_t>(current)==0x80001001);
- assert(!XE::wrapDSIGetModeInformation(fb,mode,&info) && info.width==1080 && info.height==1920 && info.depth==1);
+ assert(!XE::wrapDSIGetModeInformation(fb,offeredModes[1],&info) && info.width==1080 && info.height==1920 && info.depth==1);
  offeredData->bytes[64]^=1;
  assert(XE::wrapDSISetDetailedTimings(fb,list)==kIOReturnUnsupported && dsiFixedMode.clientMode==0x80001001);
  offered.reservedA[0]=0x80003000;
@@ -228,19 +229,20 @@ int main(){
  assert(dsiModeCoherent(fb) && renewed->refs==1);
  assert(XE::wrapDSIValidateMode(fb,static_cast<int32_t>(0x80001001),nullptr,&timing)==kIOReturnBadArgument);
  assert(!XE::wrapDSIValidateMode(fb,static_cast<int32_t>(0x80003000),nullptr,&timing) && timing==dsiFixedMode.data->getBytesNoCopy());
- assert(!XE::wrapDSIGetModes(fb,&mode) && static_cast<uint32_t>(mode)==0x80003000);
+ assert(XE::wrapDSIGetModeCount(fb)==2);
+ assert(!XE::wrapDSIGetModes(fb,offeredModes) && static_cast<uint32_t>(offeredModes[0])==FixedModeID && static_cast<uint32_t>(offeredModes[1])==0x80003000);
  assert(!XE::wrapDSIGetCurrentMode(fb,&current,&depth) && static_cast<uint32_t>(current)==0x80003000);
  // Rotation offers must survive validation without changing the retained wire mode.
  auto rotated=offered;rotated.reservedA[0]=0x80005000;rotated.scalerFlags=0x30;rotated.horizontalScaled=1920;rotated.verticalScaled=1080;
  auto rotationList=OSArray::withCapacity(2);auto rotationData=OSData::withBytes(&rotated,sizeof(rotated));
  rotationList->setObject(renewedData);rotationList->setObject(rotationData);
  assert(!XE::wrapDSISetDetailedTimings(fb,rotationList));
- assert(XE::wrapDSIGetModeCount(fb)==2);int32_t pair[2];assert(!XE::wrapDSIGetModes(fb,pair));
- assert(static_cast<uint32_t>(pair[1])==rotated.reservedA[0]);
- assert(!XE::wrapDSIValidateMode(fb,pair[1],nullptr,&timing));
+ assert(XE::wrapDSIGetModeCount(fb)==3);int32_t pair[3];assert(!XE::wrapDSIGetModes(fb,pair));
+ assert(static_cast<uint32_t>(pair[0])==FixedModeID && static_cast<uint32_t>(pair[2])==rotated.reservedA[0]);
+ assert(!XE::wrapDSIValidateMode(fb,pair[2],nullptr,&timing));
  assert(static_cast<const Timing *>(timing)->numLinks==1 && rotated.numLinks==2);
  assert(static_cast<const Timing *>(timing)->scalerFlags==0x30 && !dsiFixedMode.timing.scalerFlags);
- assert(!XE::wrapDSIGetModeInformation(fb,pair[1],&info) && info.width==1920 && info.height==1080);
+ assert(!XE::wrapDSIGetModeInformation(fb,pair[2],&info) && info.width==1920 && info.height==1080);
  // A large OS list with many distinct scaled dimensions must not be
  // rejected by the former 32-mode capacity or 1024-index gates.
  auto many=OSArray::withCapacity(1);
@@ -254,13 +256,14 @@ int main(){
  capacityOK=true;appendOK=false;
  assert(XE::wrapDSISetDetailedTimings(fb,many)==kIOReturnNoResources);
  appendOK=true;
- assert(dsiFixedMode.offeredData==previous && XE::wrapDSIGetModeCount(fb)==2 && calls[0]==beforePublish);
- assert(!XE::wrapDSISetDetailedTimings(fb,many) && XE::wrapDSIGetModeCount(fb)==1100);
- int32_t modes[1100];assert(!XE::wrapDSIGetModes(fb,modes));
- for(unsigned i=0;i<1100;++i){assert(static_cast<uint32_t>(modes[i])==0x80006000+i);
-  assert(!XE::wrapDSIValidateMode(fb,modes[i],nullptr,&timing));
+ assert(dsiFixedMode.offeredData==previous && XE::wrapDSIGetModeCount(fb)==3 && calls[0]==beforePublish);
+ assert(!XE::wrapDSISetDetailedTimings(fb,many) && XE::wrapDSIGetModeCount(fb)==1101);
+ int32_t modes[1101];assert(!XE::wrapDSIGetModes(fb,modes));
+ assert(static_cast<uint32_t>(modes[0])==FixedModeID);
+ for(unsigned i=0;i<1100;++i){assert(static_cast<uint32_t>(modes[i+1])==0x80006000+i);
+  assert(!XE::wrapDSIValidateMode(fb,modes[i+1],nullptr,&timing));
   assert(static_cast<const Timing *>(timing)->horizontalScaled==1280+2*i);
-  assert(!XE::wrapDSIGetModeInformation(fb,modes[i],&info) && info.width==1280+2*i && info.height==720+i);}
+  assert(!XE::wrapDSIGetModeInformation(fb,modes[i+1],&info) && info.width==1280+2*i && info.height==720+i);}
  many->release();assert(!XE::wrapDSISetDetailedTimings(fb,rotationList));
  // A new quarter-turn generation can contain no unrotated wire alias.
  auto landscape=OSArray::withCapacity(2);auto scaled=rotated;

@@ -35,7 +35,16 @@ template<class Compute> bool prepareGeometry(void *fb,void *path,const Profile &
     // Check the allocated geometry, not an OS rotation/mode whitelist. This
     // transaction retains the scanout and can own a separate GPU source only.
     const uint32_t pitch=((width*4+127)/128)*128;
-    const auto transform=field<uint32_t>(fb,0x4338);
+    auto transform=field<uint32_t>(fb,0x4338);
+    // On TGL/ADL-P (controller+0xE51!=0), native 1:1 180-degree rotation
+    // selects HW plane flip (0x80), which is incompatible with the retained
+    // DSI0 fixed scanout / Display13WM::supportedRGBControl (no rotation bits).
+    // Convert 0x80 to Apple's existing GPU-rotation transform (0x10) so 180-deg
+    // uses a separate GPU logical buffer just like scaled 180-deg and 90/270-deg.
+    if(presentation && transform==0x80U && (timing.scalerFlags&0xF0U) && !(timing.scalerFlags&0x10U)) {
+        transform=0x10U;
+        put(fb,0x4338,transform);
+    }
     const bool gpuTransform=(transform&0x30) && !(transform&~0x30U);
     const bool valid=width && height && uint64_t(width)*4+127<=UINT32_MAX &&
         uint64_t(pitch)*height<=UINT32_MAX && field<uint32_t>(fb,0x430C)==width && field<uint32_t>(fb,0x4310)==height &&

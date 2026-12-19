@@ -210,7 +210,14 @@ bool XE::releaseDSIFixedMode(IOService *fb) {
 uint32_t XE::wrapDSIDDC(IOService *fb,uint32_t block,uint8_t *data,uint64_t *length,uint32_t flags,OSObject *path) {
     if(!callbackXE->adlnOutputWiring.dsi)return FunctionCast(wrapDSIDDC,callbackXE->orgDSIMode[8])(fb,block,data,length,flags,path);
     if(!fb || fb->getMetaClass()->getClassSize()<0x4B90)return kIOReturnNotReady;
-    if(Display13FBMemory::field<uint32_t>(fb,0x1DC))return FunctionCast(wrapDSIDDC,callbackXE->orgDSIMode[8])(fb,block,data,length,flags,path);
+    if(Display13FBMemory::field<uint32_t>(fb,0x1DC)) {
+        const auto extRes=FunctionCast(wrapDSIDDC,callbackXE->orgDSIMode[8])(fb,block,data,length,flags,path);
+#ifdef KERNEL
+        if(extRes==kIOReturnSuccess && data && length && *length>=128 && (block==1 || block==2))
+            display13AudioRecordEDID(fb,block,data,true);
+#endif
+        return extRes;
+    }
     const auto result=[&]() -> uint32_t {
         if(!length || !data)return kIOReturnBadArgument;
         const auto capacity=*length;*length=0;
@@ -240,7 +247,14 @@ uint32_t XE::wrapDSIGetOnlineInfo(IOService *fb,OSObject *path,uint8_t *online,u
             if(!online || !edid)return kIOReturnBadArgument;
             *online=0;bzero(edid,128);return kIOReturnSuccess;
         }
-        return FunctionCast(wrapDSIGetOnlineInfo,callbackXE->orgDSIMode[7])(fb,path,online,edid);
+        const auto extRes=FunctionCast(wrapDSIGetOnlineInfo,callbackXE->orgDSIMode[7])(fb,path,online,edid);
+#ifdef KERNEL
+        if(extRes==kIOReturnSuccess && online) {
+            if(*online && edid)display13AudioRecordEDID(fb,1,edid,true);
+            else if(!*online)display13AudioRecordEDID(fb,0,nullptr,false);
+        }
+#endif
+        return extRes;
     }
     if(!online || !edid)return kIOReturnBadArgument;
     *online=0;bzero(edid,128);
@@ -403,8 +417,17 @@ uint32_t XE::wrapDSIGetModes(IOService *fb,int32_t *modes) {
         if(!dsiModeTarget(fb))return FunctionCast(wrapDSIGetModes,callbackXE->orgDSIMode[2])(fb,modes);
         DSIModeScope scope(fb);if(!scope.lock || !dsiModeCoherent(fb))return kIOReturnNotReady;
         if(!modes)return kIOReturnBadArgument;
-        if(dsiFixedMode.offerCount)for(unsigned i=0;i<dsiFixedMode.offerCount;++i)modes[i]=dsiFixedMode.offered[i].reservedA[0];
-        else *modes=dsiFixedMode.clientMode;return kIOReturnSuccess;
+        // Always expose positive FixedModeID ahead of negative 0x8000xxxx offers:
+        // CoreDisplay's IOFBBuildModeList skips negative mode IDs when collecting
+        // driver modes, and needs a positive driver mode so its DM.flags
+        // (including kDisplayModeValidForHiResFlag) survive rotation rebuilds.
+        unsigned out=0;
+        modes[out++]=static_cast<int32_t>(XELP::DSI::AppleAdapter::FixedModeID);
+        for(unsigned i=0;i<dsiFixedMode.offerCount;++i) {
+            if(dsiFixedMode.offered[i].reservedA[0]!=XELP::DSI::AppleAdapter::FixedModeID)
+                modes[out++]=dsiFixedMode.offered[i].reservedA[0];
+        }
+        return kIOReturnSuccess;
     }();
     recordDSIClient(fb,3,modes!=nullptr,result);
     return result;
@@ -414,7 +437,9 @@ uint32_t XE::wrapDSIGetModeCount(IOService *fb) {
     recordDSIClient(fb,4,0,UINT32_MAX);
     const auto result=[&]() -> uint32_t {
         if(!dsiModeTarget(fb))return FunctionCast(wrapDSIGetModeCount,callbackXE->orgDSIMode[3])(fb);
-        DSIModeScope scope(fb);return scope.lock && dsiModeCoherent(fb) ? (dsiFixedMode.offerCount ? dsiFixedMode.offerCount : 1) : 0;
+        DSIModeScope scope(fb);
+        if(!scope.lock || !dsiModeCoherent(fb))return 0;
+        return dsiFixedMode.offerCount+1;
     }();
     recordDSIClient(fb,4,0,result);
     return result;
@@ -456,7 +481,8 @@ uint32_t XE::wrapDSIValidateDetailed(IOService *fb,void *raw,uint64_t size) {
     const auto result=FunctionCast(wrapDSIValidateDetailed,callbackXE->orgDSIDetailedValidation)(fb,raw,size);
     // CoreDisplay consumes this before getInformationForDisplayMode. Advertise
     // framebuffer storage depth without changing the panel's RGB8 timing.
-    if(observe && !result)static_cast<XELP::DSI::AppleAdapter::ModeInformation *>(raw)->depth=XELP::DSI::AppleAdapter::MaxFramebufferDepth;
+    if(observe && !result)static_cast<XELP::DSI::AppleAdapter::ModeInformation *>(raw)->depth=
+        XELP::DSI::AppleAdapter::MaxFramebufferDepth;
     if(observe) {
         static uint32_t sequence=0;record[0]=1;record[1]=__sync_add_and_fetch(&sequence,1);
         record[2]=result;record[3]=Display13FBMemory::field<uint32_t>(fb,0x4318);
