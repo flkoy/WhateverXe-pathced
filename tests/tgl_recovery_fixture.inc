@@ -62,7 +62,7 @@ int main() {
         field<decltype(&increment)>(eventsVT,0x1D8)=increment;
         field<uint32_t>(affected,0x20)=17;field<uint32_t>(affected,0x17C)=initial;
         initialFailures=initial;nativeOK=ok;replaceScheduler=replaceOwner=replace;timeout=expired;
-        expectStamp=engine==2 && ok && present;
+        expectStamp=engine!=0 && engine<6 && ok && present;
         resets=resumes=stage=tglRecoveryCalls=tglRecoveryReturns=0;ticks=0;
         std::memset(tglRecoveryRecords,0,sizeof(tglRecoveryRecords));
         XE::wrapTGLRecovery(channel);

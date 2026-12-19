@@ -13,15 +13,17 @@ while depth:
     end += 1
 entry = source[start:end]
 header = (root / 'WhateverXe/kern_tgl_recovery.hpp').read_text()
-select = 'result.resetOK && result.engine==2 && affected'
+select = 'result.resetOK && result.engine!=0 && result.engine<6 && affected'
 submit = 'stamp.submit(affected);'
 wait = 'stamp.wait(ring,&result.observedStamp,result.targetStamp,1000000)'
 account = 'if (timedOut) ++field<uint32_t>(affected,0x17C);'
 owner = 'owner=field<void *>(channel,0x18);\n\t\tvoid *events'
 mutations = {
-    'equivalent': (select, 'affected && 2==result.engine && result.resetOK'),
-    'wrong_engine': (select, select.replace('==2', '==0')),
-    'stamp_after_failed_reset': (select, 'result.engine==2 && affected'),
+    'equivalent': (select, 'affected && 0!=result.engine && 6>result.engine && result.resetOK'),
+    'wrong_engine': (select, 'result.resetOK && result.engine==0 && affected'),
+    'bcs_only': (select, 'result.resetOK && result.engine==2 && affected'),
+    'unbounded_engine': (select, 'result.resetOK && result.engine!=0 && affected'),
+    'stamp_after_failed_reset': (select, 'result.engine!=0 && result.engine<6 && affected'),
     'omit_submit': (submit, ''),
     'duplicate_submit': (submit, submit+'\n'+submit),
     'wrong_timeout': (wait, wait.replace('1000000', '100000')),
