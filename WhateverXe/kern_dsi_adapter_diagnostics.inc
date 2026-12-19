@@ -312,6 +312,98 @@ static bool dsiDCSBacklightSerialize(void *,void *,OSSerialize *serializer) {
     auto data=OSData::withBytes(copy,sizeof(copy));if(!data)return false;
     const bool ok=data->serialize(serializer);data->release();return ok;
 }
+static bool dsiDisplay13AudioSerialize(void *,void *,OSSerialize *serializer) {
+    uint32_t copy[24] {};
+    copy[0]=1;
+    auto &c=display13FBPower;
+    if(c.lock) {
+        IOLockLock(c.lock);
+        if(c.engineEnabled && !c.bridge.state.suspended && c.map &&
+           c.map->getVirtualAddress() && c.map->getLength()==0x1000000) {
+            auto base=reinterpret_cast<volatile uint8_t *>(c.map->getVirtualAddress());
+            auto rd=[base](uint32_t r)->uint32_t{return *reinterpret_cast<volatile uint32_t *>(base+r);};
+            const uint32_t wells=rd(0x45404);
+            copy[1]=wells;
+            copy[2]=rd(0x42000);
+            copy[3]=rd(0x46000);
+            const bool pw2=(wells!=UINT32_MAX) && ((wells&0x000FU)==0x000FU);
+            const bool pipeB=(wells!=UINT32_MAX) && Display13FBIRQ::powered(wells,1);
+            copy[4]=pw2 ? 1U : 0U;
+            copy[5]=pipeB ? 1U : 0U;
+            if(pw2) {
+                copy[6]=rd(0x65900);  // AUD_FREQ_CNTRL
+                copy[7]=rd(0x650C0);  // AUD_PIN_ELD_CP_VLD
+                copy[8]=rd(0x65000);  // AUD_CONFIG_A
+                copy[9]=rd(0x65100);  // AUD_CONFIG_B
+                copy[10]=rd(0x65110); // AUD_MISC_CTRL_B
+                copy[11]=rd(0x65160); // AUD_M_CTS_ENABLE_B
+                copy[12]=rd(0x651B4); // AUD_DIP_ELD_CTRL_ST_B
+                copy[13]=rd(0x650B4); // AUD_DIP_ELD_CTRL_ST_A
+                copy[14]=rd(0x65F10); // AUD_CHICKENBIT_REG
+                copy[15]=rd(0x65F14); // AUD_CHICKENBIT_REG2
+                copy[16]=rd(0x65F18); // AUD_CHICKENBIT_REG3
+                copy[17]=rd(0x65F1C); // AUD_CHICKENBIT_REG4
+                copy[18]=rd(0x48414); // AUDIO_PIN_BUF_CTL (bit31=AUD_PIN_BUF_ENABLE)
+            }
+            if(pipeB) {
+                copy[19]=rd(0x61400); // TRANS_DDI_FUNC_CTL_B
+                copy[20]=rd(0x61200); // TGL_VIDEO_DIP_CTL_B
+                copy[21]=rd(0x71008); // TRANSCONF_B
+                copy[22]=rd(0x61000); // HTOTAL_B
+                copy[23]=rd(0x6100C); // VTOTAL_B
+            }
+        }
+        IOLockUnlock(c.lock);
+    }
+    auto data=OSData::withBytes(copy,sizeof(copy));if(!data)return false;
+    const bool ok=data->serialize(serializer);data->release();return ok;
+}
+static bool dsiPipeBLiveSerialize(void *,void *,OSSerialize *serializer) {
+    uint32_t copy[24] {};
+    copy[0]=1;
+    auto &c=display13FBPower;
+    if(c.lock) {
+        IOLockLock(c.lock);
+        if(c.engineEnabled && !c.bridge.state.suspended && c.map &&
+           c.map->getVirtualAddress() && c.map->getLength()==0x1000000) {
+            auto base=reinterpret_cast<volatile uint8_t *>(c.map->getVirtualAddress());
+            auto rd=[base](uint32_t r)->uint32_t{return *reinterpret_cast<volatile uint32_t *>(base+r);};
+            const uint32_t wells=rd(0x45404);
+            copy[1]=wells;
+            copy[2]=rd(0x45454);  // PWR_WELL_CTL_DDI
+            copy[3]=rd(0x45444);  // PWR_WELL_CTL_AUX
+            const bool pw2=(wells!=UINT32_MAX) && ((wells&0x000FU)==0x000FU);
+            const bool pipeB=(wells!=UINT32_MAX) && Display13FBIRQ::powered(wells,1);
+            if(pipeB) {
+                copy[4]=rd(0x71008);  // TRANSCONF_B
+                copy[5]=rd(0x71040);  // PIPE_FRMCOUNT_B
+                copy[6]=rd(0x71180);  // PLANE_CTL_1_B
+                copy[7]=rd(0x71188);  // PLANE_STRIDE_1_B
+                copy[8]=rd(0x71190);  // PLANE_SIZE_1_B
+                copy[9]=rd(0x7119C);  // PLANE_SURF_1_B
+                copy[10]=rd(0x711AC); // PLANE_SURFLIVE_1_B
+                copy[11]=rd(0x61400); // TRANS_DDI_FUNC_CTL_B
+                copy[12]=rd(0x61540); // DP_TP_CTL_B
+                copy[13]=rd(0x61544); // DP_TP_STATUS_B
+                copy[14]=rd(0x46144); // TRANS_CLK_SEL_B
+            }
+            if(pw2) {
+                copy[15]=rd(0x64300);  // DDI_BUF_CTL_TC1
+                copy[16]=rd(0x64400);  // DDI_BUF_CTL_TC2
+                copy[17]=rd(0x4610C);  // PORT_CLK_SEL_TC1
+                copy[18]=rd(0x46110);  // PORT_CLK_SEL_TC2
+                copy[19]=rd(0x46038);  // TC1_PLL_ENABLE
+                copy[20]=rd(0x46040);  // TC2_PLL_ENABLE
+                copy[21]=rd(0x164280); // DPCLKA_CFGCR0
+                copy[22]=rd(0x161504); // TC2_READY
+                copy[23]=rd(0x1638C0); // FIA_LANES
+            }
+        }
+        IOLockUnlock(c.lock);
+    }
+    auto data=OSData::withBytes(copy,sizeof(copy));if(!data)return false;
+    const bool ok=data->serialize(serializer);data->release();return ok;
+}
 #endif
 
 static void dsiPublishIRQLive() {
@@ -335,6 +427,16 @@ static void dsiPublishIRQLive() {
     if(flip) {
         IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIFlipDiag",flip);
         flip->release();
+    }
+    auto audio=OSSerializer::forTarget(nullptr,dsiDisplay13AudioSerialize);
+    if(audio) {
+        IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13AudioLive",audio);
+        audio->release();
+    }
+    auto pipeBLive=OSSerializer::forTarget(nullptr,dsiPipeBLiveSerialize);
+    if(pipeBLive) {
+        IORegistryEntry::getRegistryRoot()->setProperty("WEXPipeBLive",pipeBLive);
+        pipeBLive->release();
     }
     auto dcs=OSSerializer::forTarget(nullptr,dsiDCSBacklightSerialize);
     if(dcs) {

@@ -85,6 +85,7 @@ public:
     void setHostSleepReady(bool ready) { hostSleepReady=ready; }
     void setHostWakeRecoveryReady(bool ready) { hostWakeRecoveryReady=ready; }
     void setHostFramebufferEvent(mach_vm_address_t event) { hostFramebufferEvent=event; }
+    void setHostFramebufferNotify(mach_vm_address_t fn) { hostFramebufferNotify=fn; }
 
 private:
     bool adlpLoadOnly {};
@@ -288,7 +289,7 @@ private:
     bool processDSINativeTransactions(KernelPatcher &,size_t,mach_vm_address_t,size_t);
     bool processDisplay13NativeAttributes(KernelPatcher &,size_t,mach_vm_address_t,size_t);
     mach_vm_address_t orgDSIAttributes[4] {};
-    mach_vm_address_t display13FramebufferEvent {},hostFramebufferEvent {};
+    mach_vm_address_t display13FramebufferEvent {},hostFramebufferEvent {},hostFramebufferNotify {};
     uint32_t dsiWakeDegraded {},dsiWakeIncomplete {},dsiWakeRejections {};
     bool hostSleepReady {},hostWakeRecoveryReady {};
     bool dsiSystemWakeNotify {},display13PagingLayoutKnown {},dsiFirstWakeLatch {};

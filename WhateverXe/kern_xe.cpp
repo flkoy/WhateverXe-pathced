@@ -35,6 +35,7 @@
 #include "kern_display13_tc_aux.hpp"
 #include "kern_display13_tc_mode.hpp"
 #include "kern_display13_tc_lightup.hpp"
+#include "kern_display13_audio.hpp"
 #include "kern_display13_tc_native.hpp"
 #include "kern_xelp_port_wait.hpp"
 #include "kern_xelp_link_requirements.hpp"
@@ -2658,9 +2659,12 @@ struct TGLFaultRecord { uint64_t q[24];uint32_t ready; };
 static TGLFaultRecord tglFault[5];
 // Gen12 PAT/MOCS display-coherency configuration + flip/FBC/DCS backlight counters.
 static uint32_t wexDSIPatRecord[24] {1};
-static uint32_t wexDSIFlipDiag[16] {1};
+static uint32_t wexDSIFlipDiag[16] {2};
 static uint32_t wexDSIDCSDiag[24] {3};
 #ifdef KERNEL
+static uint32_t wexDSIPendingFlip {0};
+static uint32_t wexDSIPendingFlipVbls {0};
+static uint32_t wexDSIPendingFlipRearms {0};
 static uint32_t wexDSIDCSHwLock {0};
 static uint32_t wexDSIDCSLastSent {UINT32_MAX};
 static uint32_t wexDSIDCSUserLevel12 {0x0800U};
@@ -5471,7 +5475,379 @@ struct Display13FBSSTIO {
  IOMemoryMap *map;
  uint32_t read(uint32_t reg) const {return *reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()+reg);}
  void write(uint32_t reg,uint32_t value) {*reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()+reg)=value;}
+ void delayUs(unsigned us) const {IODelay(us);}
 };
+
+struct Display13AudioRuntime {
+    struct ExtEDIDSlot {
+        bool hasBase {};
+        bool hasExt {};
+        uint8_t base[128] {};
+        uint8_t ext[128] {};
+    } edid[4] {};
+    struct ActivePipe {
+        bool active {};
+        unsigned ddi {};
+        unsigned fbIndex {};
+        bool isDP {};
+        uint32_t codecInfo {};
+        IOService *fb {};
+        uint32_t gen {};
+    } pipe[3] {};
+    uint32_t enableCount {};
+    uint32_t disableCount {};
+    uint32_t refreshCount {};
+    uint32_t freqRestoreCount {};
+    uint32_t reNotifyCount {};
+    uint32_t savedAudFreq {Display13Audio::kDefaultAdlpAudFreq};
+    mach_vm_address_t deliverNotifyFn {};
+    uint32_t lastDDI {};
+    uint32_t lastPipe {};
+    uint32_t lastIsDP {};
+    uint32_t lastCodecInfo {};
+    Display13Audio::ELDBuildResult lastELD {};
+    Display13Audio::ProgramResult lastProg {};
+#ifdef KERNEL
+    thread_call_t verifyCall {};
+    thread_call_t hdaNotifyCall {};
+    IONotifier *hdaNotifier {};
+    bool hdaNotifierArmed {};
+    bool hdaSeen {};
+    uint32_t hdaNotifyGen[3] {};
+#endif
+};
+static Display13AudioRuntime display13AudioRuntime;
+
+static void display13AudioPublishReceipt();
+
+static void display13AudioSaveFreqLocked(uint32_t freq) {
+    if(freq && freq!=UINT32_MAX)display13AudioRuntime.savedAudFreq=freq;
+}
+
+static void display13AudioCaptureFreqLocked(IOMemoryMap *map) {
+    if(!map || !map->getVirtualAddress() || map->getLength()!=0x1000000)return;
+    Display13FBSSTIO io{map};
+    const uint32_t wells=io.read(Display13Audio::kRegPwrWellCtlDrv);
+    if(wells!=UINT32_MAX && (wells&0x000FU)==0x000FU) {
+        const uint32_t f=io.read(Display13Audio::kRegAudFreqCntrl);
+        if(f && f!=UINT32_MAX)display13AudioRuntime.savedAudFreq=f;
+    }
+}
+
+static bool display13AudioRestoreFreqLocked(IOMemoryMap *map) {
+    if(!map || !map->getVirtualAddress() || map->getLength()!=0x1000000)return false;
+    Display13FBSSTIO io{map};
+    auto &rt=display13AudioRuntime;
+    uint32_t before=0,after=0;
+    bool restored=false;
+    (void)Display13Audio::ensureAudFreq(io,rt.savedAudFreq,before,after,restored);
+    if(restored) {
+        rt.lastProg.audFreqBefore=before;
+        rt.lastProg.audFreqAfter=after;
+        ++rt.freqRestoreCount;
+    }
+    return restored;
+}
+
+static void display13AudioEnsureValidAll(unsigned filterFBIndex) {
+    auto &c=display13FBPower;
+    if(!c.lock)return;
+    bool repaired=false;
+    IOLockLock(c.lock);
+    if(c.engineEnabled && !c.bridge.state.suspended && c.map &&
+       c.map->getVirtualAddress() && c.map->getLength()==0x1000000) {
+        auto &rt=display13AudioRuntime;
+        Display13FBSSTIO io{c.map};
+        for(unsigned p=1;p<3;++p) {
+            if(!rt.pipe[p].active)continue;
+            if(filterFBIndex && rt.pipe[p].fbIndex!=filterFBIndex)continue;
+            if(rt.lastELD.length<20)continue;
+            Display13Audio::ProgramResult prog {};
+            if(Display13Audio::ensureValid(io,p,rt.pipe[p].isDP,rt.lastELD.bytes,rt.lastELD.length,prog,rt.savedAudFreq)) {
+                if(prog.audFreqBefore!=prog.audFreqAfter)++rt.freqRestoreCount;
+                rt.lastProg=prog;
+                ++rt.refreshCount;
+                repaired=true;
+            }
+        }
+    }
+    IOLockUnlock(c.lock);
+    if(repaired)display13AudioPublishReceipt();
+}
+
+#ifdef KERNEL
+static void display13AudioVerifyCallback(thread_call_param_t,thread_call_param_t) {
+    display13AudioEnsureValidAll(0);
+}
+
+static void display13AudioHDANotifyCallback(thread_call_param_t,thread_call_param_t) {
+    auto &c=display13FBPower;
+    if(!c.lock)return;
+    IOService *targetFB=nullptr;
+    uint32_t targetCodecInfo=0;
+    mach_vm_address_t notifyFn=0;
+    IOLockLock(c.lock);
+    if(c.engineEnabled && !c.bridge.state.suspended && c.map &&
+       c.map->getVirtualAddress() && c.map->getLength()==0x1000000) {
+        auto &rt=display13AudioRuntime;
+        notifyFn=rt.deliverNotifyFn;
+        Display13FBSSTIO io{c.map};
+        for(unsigned p=1;p<3;++p) {
+            if(!rt.pipe[p].active || !rt.pipe[p].fb)continue;
+            if(!rt.hdaNotifyGen[p] || rt.pipe[p].gen!=rt.hdaNotifyGen[p])continue;
+            if(c.pipe[p].memoryFramebuffer!=rt.pipe[p].fb || c.pipe[p].destroyingPath)continue;
+            rt.hdaNotifyGen[p]=0;
+            if(rt.lastELD.length>=20) {
+                Display13Audio::ProgramResult prog {};
+                if(Display13Audio::ensureValid(io,p,rt.pipe[p].isDP,rt.lastELD.bytes,rt.lastELD.length,prog,rt.savedAudFreq)) {
+                    if(prog.audFreqBefore!=prog.audFreqAfter)++rt.freqRestoreCount;
+                    rt.lastProg=prog;
+                    ++rt.refreshCount;
+                }
+            } else {
+                (void)display13AudioRestoreFreqLocked(c.map);
+            }
+            targetFB=rt.pipe[p].fb;
+            targetCodecInfo=rt.pipe[p].codecInfo;
+            targetFB->retain();
+            break;
+        }
+    }
+    IOLockUnlock(c.lock);
+    if(!targetFB)return;
+    if(targetCodecInfo)targetFB->setProperty("audio-codec-info",targetCodecInfo,32);
+    // Deliver a balanced kIOFBNotifyDisplayModeWillChange (1) +
+    // kIOFBNotifyDisplayModeDidChange (2) pair so IOAccelDisplayMachine's
+    // mode-change depth counter (0x10c) stays net-zero (0 -> 1 -> 0) and
+    // never underflows to -1 (which breaks subsequent hotplug replugs).
+    if(notifyFn) {
+        auto fn=reinterpret_cast<IOReturn (*)(IOService *,int32_t,void *)>(notifyFn);
+        fn(targetFB,1,nullptr);
+        fn(targetFB,2,nullptr);
+    }
+    targetFB->release();
+    if(notifyFn) {
+        IOLockLock(c.lock);
+        ++display13AudioRuntime.reNotifyCount;
+        IOLockUnlock(c.lock);
+        display13AudioPublishReceipt();
+    }
+}
+
+static bool display13AudioHDAMatched(void *,void *,IOService *service,IONotifier *) {
+    if(!service)return true;
+    auto addr=OSDynamicCast(OSNumber,service->getProperty("IOHDACodecAddress"));
+    if(!addr || addr->unsigned32BitValue()!=2U)return true;
+    auto &c=display13FBPower;
+    if(!c.lock)return true;
+    IOLockLock(c.lock);
+    auto &rt=display13AudioRuntime;
+    if(!rt.hdaSeen) {
+        rt.hdaSeen=true;
+        bool needNotify=false;
+        for(unsigned p=1;p<3;++p) {
+            if(rt.pipe[p].active && rt.pipe[p].fb &&
+               c.pipe[p].memoryFramebuffer==rt.pipe[p].fb && !c.pipe[p].destroyingPath) {
+                rt.hdaNotifyGen[p]=rt.pipe[p].gen;
+                needNotify=true;
+            }
+        }
+        if(needNotify && rt.hdaNotifyCall) {
+            uint64_t deadline=0;
+            clock_interval_to_deadline(1500,kMillisecondScale,&deadline);
+            thread_call_enter_delayed(rt.hdaNotifyCall,deadline);
+        }
+    }
+    IOLockUnlock(c.lock);
+    return true;
+}
+
+static void display13AudioArmNotifier() {
+    auto &c=display13FBPower;
+    if(!c.lock)return;
+    bool shouldArm=false;
+    IOLockLock(c.lock);
+    auto &rt=display13AudioRuntime;
+    if(!rt.hdaNotifyCall)rt.hdaNotifyCall=thread_call_allocate(display13AudioHDANotifyCallback,nullptr);
+    if(!rt.hdaNotifierArmed) {
+        rt.hdaNotifierArmed=true;
+        shouldArm=true;
+    }
+    IOLockUnlock(c.lock);
+    if(shouldArm) {
+        if(auto match=IOService::serviceMatching("IOHDACodecDevice")) {
+            auto notifier=IOService::addMatchingNotification(
+                gIOPublishNotification,match,display13AudioHDAMatched,nullptr,nullptr,0);
+            match->release();
+            IOLockLock(c.lock);
+            display13AudioRuntime.hdaNotifier=notifier;
+            IOLockUnlock(c.lock);
+        }
+    }
+}
+#endif
+
+static void display13AudioEnsureValidForFB(IOService *fb) {
+    if(!fb)return;
+    const uint32_t fbIndex=Display13FBMemory::field<uint32_t>(fb,0x1DC);
+    if(fbIndex<1 || fbIndex>=4)return;
+    display13AudioEnsureValidAll(fbIndex);
+}
+
+static void display13AudioPublishReceipt() {
+    auto &c=display13FBPower;
+    if(!c.lock)return;
+    uint32_t rec[20] {};
+    uint8_t eldCopy[Display13Audio::kMaxEldBytes] {};
+    uint32_t eldLen=0;
+    IOLockLock(c.lock);
+    const auto &rt=display13AudioRuntime;
+    rec[0]=2;
+    rec[1]=rt.enableCount;
+    rec[2]=rt.disableCount;
+    rec[3]=rt.refreshCount;
+    rec[4]=rt.lastDDI;
+    rec[5]=rt.lastPipe;
+    rec[6]=rt.lastIsDP;
+    rec[7]=rt.lastCodecInfo;
+    rec[8]=rt.lastELD.flags;
+    rec[9]=rt.lastELD.length;
+    rec[10]=rt.lastProg.vldBefore;
+    rec[11]=rt.lastProg.vldAfter;
+    rec[12]=rt.lastProg.dipCtrlBefore;
+    rec[13]=rt.lastProg.dipCtrlAfter;
+    rec[14]=rt.lastProg.audCfgBefore;
+    rec[15]=rt.lastProg.audCfgAfter;
+    rec[16]=rt.savedAudFreq;
+    rec[17]=rt.freqRestoreCount;
+    rec[18]=rt.reNotifyCount;
+    rec[19]=rt.lastProg.audFreqAfter;
+    eldLen=rt.lastELD.length<=Display13Audio::kMaxEldBytes ? rt.lastELD.length : Display13Audio::kMaxEldBytes;
+    if(eldLen)memcpy(eldCopy,rt.lastELD.bytes,eldLen);
+    IOLockUnlock(c.lock);
+    auto root=IORegistryEntry::getRegistryRoot();
+    if(!root)return;
+    root->setProperty("WEXDisplay13AudioELD",rec,sizeof(rec));
+    if(eldLen)root->setProperty("WEXDisplay13AudioELDBytes",eldCopy,eldLen);
+}
+
+static void display13AudioEnableForPipe(IOService *fb,unsigned ddi,unsigned pipe,bool isDP,mach_vm_address_t deliverNotifyFn) {
+    auto &c=display13FBPower;
+    if(!c.lock || !fb || ddi<3 || ddi>6 || pipe<1 || pipe>=3)return;
+    const uint32_t fbIndex=Display13FBMemory::field<uint32_t>(fb,0x1DC);
+    if(fbIndex<1 || fbIndex>=4)return;
+    const uint32_t codecInfo=Display13Audio::codecInfoForADLP(ddi);
+    // Publish audio-codec-info on AppleIntelFramebuffer@1..N BEFORE hwSetMode
+    // fires kIOFBNotifyDisplayModeDidChange so AppleHDAController passes its
+    // codec-info gate and forwards HDAGFXHeadAssociationStruct to AppleHDAHDMI_DPDriver.
+    if(codecInfo)fb->setProperty("audio-codec-info",codecInfo,32);
+    bool touched=false;
+    IOLockLock(c.lock);
+    if(deliverNotifyFn)display13AudioRuntime.deliverNotifyFn=deliverNotifyFn;
+    if(c.engineEnabled && !c.bridge.state.suspended && c.map &&
+       c.map->getVirtualAddress() && c.map->getLength()==0x1000000) {
+        auto &rt=display13AudioRuntime;
+        const auto &slot=rt.edid[fbIndex];
+        const uint8_t *base=slot.hasBase ? slot.base : nullptr;
+        const uint8_t *cta=slot.hasExt ? slot.ext : nullptr;
+        const uint64_t portID=(static_cast<uint64_t>(ddi)<<8) | static_cast<uint64_t>(pipe);
+        Display13Audio::buildELD(base,cta,isDP,portID,rt.lastELD);
+        Display13FBSSTIO io{c.map};
+        const bool pulseWake=(rt.disableCount>0);
+        Display13Audio::enable(io,pipe,isDP,rt.lastELD.bytes,rt.lastELD.length,rt.lastProg,rt.savedAudFreq,pulseWake);
+        if(rt.lastProg.audFreqBefore!=rt.lastProg.audFreqAfter)++rt.freqRestoreCount;
+        const uint32_t nextGen=rt.pipe[pipe].gen+1U ? rt.pipe[pipe].gen+1U : 1U;
+        rt.pipe[pipe]={true,ddi,fbIndex,isDP,codecInfo,fb,nextGen};
+        rt.lastDDI=ddi;
+        rt.lastPipe=pipe;
+        rt.lastIsDP=isDP ? 1U : 0U;
+        rt.lastCodecInfo=codecInfo;
+        ++rt.enableCount;
+        touched=true;
+#ifdef KERNEL
+        if(!rt.verifyCall)rt.verifyCall=thread_call_allocate(display13AudioVerifyCallback,nullptr);
+        if(rt.verifyCall) {
+            uint64_t deadline=0;
+            clock_interval_to_deadline(1500,kMillisecondScale,&deadline);
+            thread_call_enter_delayed(rt.verifyCall,deadline);
+        }
+#endif
+    }
+    IOLockUnlock(c.lock);
+    if(touched)display13AudioPublishReceipt();
+#ifdef KERNEL
+    display13AudioArmNotifier();
+#endif
+}
+
+static bool display13AudioDisableForPipeLocked(Display13FBSSTIO &io,unsigned pipe) {
+    if(pipe<1 || pipe>=3)return false;
+    auto &rt=display13AudioRuntime;
+    if(!rt.pipe[pipe].active)return false;
+    Display13Audio::disable(io,pipe,rt.lastProg);
+    rt.pipe[pipe].active=false;
+    rt.pipe[pipe].fb=nullptr;
+    ++rt.pipe[pipe].gen;
+#ifdef KERNEL
+    rt.hdaNotifyGen[pipe]=0;
+#endif
+    ++rt.disableCount;
+    return true;
+}
+
+static void display13AudioRecordEDID(IOService *fb,uint32_t block,const uint8_t *data,bool online) {
+    auto &c=display13FBPower;
+    if(!c.lock || !fb)return;
+    const uint32_t fbIndex=Display13FBMemory::field<uint32_t>(fb,0x1DC);
+    if(fbIndex<1 || fbIndex>=4)return;
+    bool refreshed=false;
+    IOLockLock(c.lock);
+    auto &rt=display13AudioRuntime;
+    auto &slot=rt.edid[fbIndex];
+    if(!online) {
+        slot.hasBase=false;
+        slot.hasExt=false;
+    } else if(data) {
+        bool updated=false;
+        if(block==1 && Display13Audio::isBaseEDID(data)) {
+            if(!slot.hasBase || memcmp(slot.base,data,128)!=0) {
+                memcpy(slot.base,data,128);
+                slot.hasBase=true;
+                updated=true;
+            }
+        } else if(block==2 && Display13Audio::isCTAExtension(data)) {
+            if(!slot.hasExt || memcmp(slot.ext,data,128)!=0) {
+                memcpy(slot.ext,data,128);
+                slot.hasExt=true;
+                updated=true;
+            }
+        }
+        // If an external pipe on this FB is already lit (e.g., CTA-861 arrived
+        // right after LightUp), refresh the hardware ELD immediately with the real SADs.
+        if(updated && c.engineEnabled && !c.bridge.state.suspended && c.map &&
+           c.map->getVirtualAddress() && c.map->getLength()==0x1000000) {
+            for(unsigned p=1;p<3;++p) {
+                if(!rt.pipe[p].active || rt.pipe[p].fbIndex!=fbIndex)continue;
+                const uint8_t *base=slot.hasBase ? slot.base : nullptr;
+                const uint8_t *cta=slot.hasExt ? slot.ext : nullptr;
+                const uint64_t portID=(static_cast<uint64_t>(rt.pipe[p].ddi)<<8) | static_cast<uint64_t>(p);
+                Display13Audio::buildELD(base,cta,rt.pipe[p].isDP,portID,rt.lastELD);
+                Display13FBSSTIO io{c.map};
+                if(Display13Audio::enable(io,p,rt.pipe[p].isDP,rt.lastELD.bytes,rt.lastELD.length,rt.lastProg,rt.savedAudFreq)) {
+                    if(rt.lastProg.audFreqBefore!=rt.lastProg.audFreqAfter)++rt.freqRestoreCount;
+                    rt.lastDDI=rt.pipe[p].ddi;
+                    rt.lastPipe=p;
+                    rt.lastIsDP=rt.pipe[p].isDP ? 1U : 0U;
+                    rt.lastCodecInfo=rt.pipe[p].codecInfo;
+                    ++rt.refreshCount;
+                    refreshed=true;
+                }
+            }
+        }
+    }
+    IOLockUnlock(c.lock);
+    if(refreshed)display13AudioPublishReceipt();
+}
 struct Display13FBDBUFIO {
 	IOMemoryMap *map;
 	bool readable(uint32_t reg) const {return map && map->getLength()==0x1000000 && map->getVirtualAddress() && !(reg&3) && reg<=0xFFFFFC;}
@@ -6597,6 +6973,14 @@ void XE::wrapDisplay13FBConfigureVBL(IOService *controller,IOService *fb,OSObjec
 			c.status=Display13FBIRQ::enable(io,c.state,excluded,adlnSharedGT(controller),1,callbackXE->adlnOutputWiring.hotplug(),callbackXE->adlnOutputWiring.typeC);
 		}
 		if(!c.state.faulted)c.status=Display13FBIRQ::vblank(io,c.state,pipe,enabled);
+#ifdef KERNEL
+		if(pipe==0 && !enabled && callbackXE->adlnOutputWiring.dsi &&
+		   callbackXE->dsiProfile.dualLink && callbackXE->dsiProfile.commandMode) {
+			__atomic_store_n(&wexDSIPendingFlip,0U,__ATOMIC_RELEASE);
+			__atomic_store_n(&wexDSIPendingFlipVbls,0U,__ATOMIC_RELAXED);
+			__atomic_store_n(&wexDSIPendingFlipRearms,0U,__ATOMIC_RELAXED);
+		}
+#endif
 	}
 	else c.status=Display13FBIRQ::fail(io,c.state,Display13FBIRQ::Status::Topology);
 	adlnIRQCache(controller,io);
@@ -6653,6 +7037,35 @@ void XE::wrapDisplay13FBProcessDE(IOService *controller,uint32_t *pipe,uint32_t 
 	if(!c.scopes.permits(reinterpret_cast<uintptr_t>(current_thread())))return;
 	const auto e=Display13FBIRQ::collect(io,c.state);c.status=e.status;
 	*pipe=e.pipe;*aux=e.aux;*hotplug=e.hotplug;
+#ifdef KERNEL
+	if(callbackXE->adlnOutputWiring.dsi && callbackXE->dsiProfile.dualLink &&
+	   callbackXE->dsiProfile.commandMode && !c.state.faulted && !c.quiescing && !(c.blockedPipes&1U)) {
+		if(e.pipe&(1U<<3)) {
+			if(__atomic_load_n(&wexDSIPendingFlipRearms,__ATOMIC_RELAXED)!=0U)
+				__atomic_fetch_add(&wexDSIFlipDiag[11],1U,__ATOMIC_RELAXED);
+			__atomic_store_n(&wexDSIPendingFlip,0U,__ATOMIC_RELEASE);
+			__atomic_store_n(&wexDSIPendingFlipVbls,0U,__ATOMIC_RELAXED);
+			__atomic_store_n(&wexDSIPendingFlipRearms,0U,__ATOMIC_RELAXED);
+		} else if((e.pipe&1U) && __atomic_load_n(&wexDSIPendingFlip,__ATOMIC_ACQUIRE)!=0U) {
+			const uint32_t vbls=__atomic_fetch_add(&wexDSIPendingFlipVbls,1U,__ATOMIC_RELAXED)+1U;
+			const uint32_t rearms=__atomic_load_n(&wexDSIPendingFlipRearms,__ATOMIC_RELAXED);
+			if(rearms<3U && vbls>=12U && (vbls%12U)==0U && io.readable(0x7019C)) {
+				const uint32_t wells=io.read(Display13FBIRQ::Driver);
+				if(Display13FBIRQ::powered(wells,0)) {
+					const uint32_t dsi0=io.read(0x7B008);
+					const uint32_t ctl=io.read(0x70180);
+					const uint32_t surf=io.read(0x7019C);
+					if((dsi0&0xC0000000U)==0xC0000000U && (ctl&0x80000000U)!=0U &&
+					   surf!=0U && surf!=UINT32_MAX && (surf&0xFFFU)==0U) {
+						io.write(0x7019C,surf);
+						__atomic_store_n(&wexDSIPendingFlipRearms,rearms+1U,__ATOMIC_RELAXED);
+						__atomic_fetch_add(&wexDSIFlipDiag[10],1U,__ATOMIC_RELAXED);
+					}
+				}
+			}
+		}
+	}
+#endif
 	if(c.state.faulted) {
 		*reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(controller)+0xD84)=0;
 		*(reinterpret_cast<uint8_t *>(controller)+0xFD4)=0;
@@ -7494,18 +7907,39 @@ void XE::wrapDisplay13DPPhyGating(void *port,bool gate) {
     }
     auto &c=display13FBPower;if(!c.lock)return;IOLockLock(c.lock);
     const auto ddi=display13TCTarget(object);bool ok=false;
+#ifdef KERNEL
+    uint32_t rec[9] {1,ddi,gate?1U:0U,0,0,0,0,0,0};
+#endif
     if(ddi>=3 && ddi<=6) {
         Display13FBTCIO io{object,ddi-3};Display13TC::Port p;Display13TC::Port::resolve(ddi,p);
         ok=(io.owned(ddi) || (gate && io.retainedOwned(ddi) && io.quiescent(ddi))) && io.linkHeld();
-        // Same fixed-DP contract as TGL: Linux leaves DP_MODE bits5:1
-        // intact during training. Do not run the donor's clear operation.
-        if(ok && gate)for(unsigned group=0;group<2;++group) {
-            const auto &mode=c.tcMode[ddi-3];
+        // Fixed legacy DP (mode 4) preserves DP_MODE bits 5:1 during training,
+        // matching TGL. USB-C DP Alt Mode (mode 3) must clear bits 5:1 on !gate
+        // (matching wrapTGLPhyClockGating) so Dekel TX lanes un-gate after replug.
+        const auto &mode=c.tcMode[ddi-3];
+#ifdef KERNEL
+        rec[3]=mode.selectedMode;
+#endif
+        if(ok && (gate || mode.selectedMode==3))for(unsigned group=0;group<2;++group) {
             if(mode.selectedMode==3 && !(mode.lanes.mask&(3U<<(2*group))))continue;
-            uint32_t value=0x3e;ok=Display13TC::PHY::access(io,p,0x1000*group+0xa0,0x3e,value,true) && ok;
+#ifdef KERNEL
+            uint32_t before=0;
+            (void)Display13TC::PHY::access(io,p,0x1000*group+0xa0,UINT32_MAX,before,false);
+            rec[4+2*group]=before;
+#endif
+            uint32_t value=gate ? 0x3eU : 0U;
+            ok=Display13TC::PHY::access(io,p,0x1000*group+0xa0,0x3e,value,true) && ok;
+#ifdef KERNEL
+            rec[5+2*group]=value;
+#endif
         }
     }
     if(!ok)adlnFault(c.clockFaulted,__LINE__);IOLockUnlock(c.lock);
+#ifdef KERNEL
+    static uint32_t gateSeq=0;
+    rec[8]=__atomic_add_fetch(&gateSeq,1U,__ATOMIC_RELAXED);
+    IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13DPPhyGate",rec,sizeof(rec));
+#endif
 }
 void XE::wrapDisplay13DPPortWrite(void *port,uint32_t reg,uint32_t value) {
     auto s=callbackXE;
@@ -7581,6 +8015,8 @@ uint32_t XE::wrapDisplay13TCLightUp(void *controller,void *rawFB,void *rawPath,c
     IOLockLock(c.lock);io.ddi=display13TCTarget(port);io.pipeIndex=Display13FBMemory::field<uint32_t>(path,0x3640);IOLockUnlock(c.lock);
     io.dp=io.ddi<7 && (self->adlnOutputWiring.dp&(1U<<io.ddi));
     const auto result=io.dp?Display13TC::lightUpDP(io,io.ddi,io.pipeIndex):Display13TC::lightUpTMDS(io,io.ddi,io.pipeIndex);
+    if(result.status==0 && io.ddi>=3 && io.ddi<=6 && io.pipeIndex>=1 && io.pipeIndex<3)
+        display13AudioEnableForPipe(fb,io.ddi,io.pipeIndex,io.dp,self->hostFramebufferNotify);
     uint32_t record[]={1,io.ddi,io.pipeIndex,uint32_t(result.stage),result.status};
     IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13TCLightUp",record,sizeof(record));
     return result.status;
@@ -7734,9 +8170,13 @@ uint32_t XE::wrapDisplay13TCSetMode(void *controller,void *fb,const void *timing
     }
     if(!self->display13FBTCHooksReady)
         return FunctionCast(wrapDisplay13TCSetMode,self->orgDisplay13TCSetMode)(controller,fb,timing);
-    return Display13TC::finishMode(
+    const auto result=Display13TC::finishMode(
         [&](){return FunctionCast(wrapDisplay13TCSetMode,self->orgDisplay13TCSetMode)(controller,fb,timing);},
         [&](){reinterpret_cast<void (*)(void *,void *,uint32_t)>(self->display13TCNotify)(controller,fb,1);});
+#ifdef KERNEL
+    if(result==kIOReturnSuccess && fb)display13AudioEnsureValidForFB(static_cast<IOService *>(fb));
+#endif
+    return result;
 }
 
 bool XE::processDisplay13FramebufferTC(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
@@ -7807,6 +8247,37 @@ bool XE::processDisplay13FramebufferTC(KernelPatcher &patcher,size_t index,mach_
                 memcmp(reinterpret_cast<void *>(address+innerBeforeOffset),innerBefore,sizeof(innerBefore)) ||
                 memcmp(reinterpret_cast<void *>(address+outerBeforeOffset),outerBefore,sizeof(outerBefore));
             return false;
+        }
+    }
+    if(adlnOutputWiring.dsi) {
+        // On ADL-P dual-DSI systems with HDEF iDisp codec (0x8086:0x281c),
+        // AppleIntelFramebuffer::freeDisplayPathResources() calls
+        // hwDisableAudioBuffer() when the last external display unplugs and clears
+        // bit 31 (AUD_PIN_BUF_ENABLE) of AUDIO_PIN_BUF_CTL (0x48414), physically
+        // disconnecting iDisp from SDI2 and causing all subsequent CORB/RIRB verbs
+        // to time out on replug. Patch hwDisableAudioBuffer() to return immediately
+        // (0 bytes of Lilu trampoline pool).
+        const auto audBufOff=patcher.solveSymbol<mach_vm_address_t>(
+            index,"__ZN31AppleIntelFramebufferController20hwDisableAudioBufferEv",address,size);
+        patcher.clearError();
+        static constexpr uint8_t audBufPrologue[9] {0x55,0x48,0x89,0xE5,0x53,0x50,0x48,0x89,0xFB};
+        static constexpr uint8_t audBufVldRead[5]  {0xBE,0xC0,0x50,0x06,0x00};
+        static constexpr uint8_t audBufCtlRead[5]  {0xBE,0x14,0x84,0x04,0x00};
+        static constexpr uint8_t audBufMask[5]     {0x25,0xFF,0xFF,0xFF,0x7F};
+        static constexpr uint8_t audBufRet[9]      {0xC3,0x48,0x89,0xE5,0x53,0x50,0x48,0x89,0xFB};
+        if(audBufOff && audBufOff>=address && audBufOff+0x60<=address+size &&
+           !memcmp(reinterpret_cast<void *>(audBufOff),audBufPrologue,sizeof(audBufPrologue)) &&
+           !memcmp(reinterpret_cast<void *>(audBufOff+0x17),audBufVldRead,sizeof(audBufVldRead)) &&
+           !memcmp(reinterpret_cast<void *>(audBufOff+0x4B),audBufCtlRead,sizeof(audBufCtlRead)) &&
+           !memcmp(reinterpret_cast<void *>(audBufOff+0x58),audBufMask,sizeof(audBufMask))) {
+            KernelPatcher::LookupPatch audPatch{currentFramebuffer,audBufPrologue,audBufRet,sizeof(audBufRet),1};
+            patcher.applyLookupPatch(&audPatch,reinterpret_cast<uint8_t *>(audBufOff),sizeof(audBufRet)+1);
+            const bool audApplied=patcher.getError()==KernelPatcher::Error::NoError &&
+                !memcmp(reinterpret_cast<void *>(audBufOff),audBufRet,sizeof(audBufRet));
+            patcher.clearError();
+            if(audApplied) {
+                IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13AudPinBufKeep",true);
+            }
         }
     }
     display13FBPower.tcSupported=true;
@@ -8253,7 +8724,7 @@ bool XE::display13StopTranscoder(void *port) {
  if(object->getMetaClass()->getClassSize()<0x3730)return false;
  const auto pipe=Display13FBMemory::field<uint32_t>(path,0x3640);
  if(pipe>=3 || Display13FBMemory::field<void *>(path,0x3648)!=port)return false;
- IOLockLock(c.lock);auto p=display13SSTPort(port);Display13FBPowerIO power{c.map};bool ok=false;
+ IOLockLock(c.lock);auto p=display13SSTPort(port);Display13FBPowerIO power{c.map};bool ok=false;bool audioDisabled=false;
  if(p && c.bridge.pipeHeld(power,pipe)) {
   const auto ddi=Display13FBMemory::field<uint32_t>(port,0x120);Display13FBSSTIO io{c.map};
   const auto buffer=io.read(0x64000+0x100*ddi),conf=io.read(0x70008+0x1000*pipe),
@@ -8263,13 +8734,22 @@ bool XE::display13StopTranscoder(void *port) {
    !(buffer&0x80000000U) && !(conf&0xc0000000U) && !((func|tp)&0x80000000U) &&
    (!(clock&0xf0000000U) || (clock>>28)==ddi+(ddi>=3?3:1)) && (!deferred.pending || deferred.port==port);
   if(ok) {
+#ifdef KERNEL
+   if(ddi>=3 && pipe>=1 && pipe<3)audioDisabled=display13AudioDisableForPipeLocked(io,pipe);
+#endif
    if(!(buffer&0x80U))IODelay(8); // DDI disable: idle or >=8us before clock removal.
    const auto value=deferred.pending?deferred.value:(clock&0x0fffffffU);
    io.write(0x46140+4*pipe,value);ok=io.read(0x46140+4*pipe)==value;
    if(ok)deferred={};
   }
  }
- IOLockUnlock(c.lock);return ok;
+ IOLockUnlock(c.lock);
+#ifdef KERNEL
+ if(audioDisabled)display13AudioPublishReceipt();
+#else
+ (void)audioDisabled;
+#endif
+ return ok;
 }
 
 bool XE::processDisplay13FramebufferSST(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
@@ -10469,6 +10949,10 @@ void XE::wrapAlderLakeNDisableDisplay(IOService *controller,IOService *fb,OSObje
 	FunctionCast(wrapAlderLakeNDisableDisplay,callbackXE->orgAlderLakeNDisableDisplay)(controller,fb,path,mode);
 }
 
+#ifdef KERNEL
+static uint64_t wexDSIWMRecover[12] {};
+#endif
+
 void XE::adlnWMEnable(OSObject *plane,bool arm,bool cursor) {
 	auto &c=display13FBPower;if(!c.lock || !plane || plane->getMetaClass()->getClassSize()<0x1C8)return;
 	auto fb=Display13FBMemory::field<IOService *>(plane,0x68);
@@ -10480,6 +10964,18 @@ void XE::adlnWMEnable(OSObject *plane,bool arm,bool cursor) {
 	// Match the donor's recursive framebuffer mutex. Never hold the owner
 	// lock while waiting to acquire it, or across native trigger/armUpdate.
 	IORecursiveLockLock(mutex);
+	{
+		IOLockLock(c.lock);
+		const auto activePipe=Display13FBMemory::boundPipe(c.pipe,fb);
+		const bool busyReentry=activePipe==0 && callbackXE->adlnOutputWiring.dsi &&
+			(c.pipe[activePipe].wmProgramming || c.pipe[activePipe].wmCommitting) &&
+			!c.dbuf.unretired && c.pipe[activePipe].wmProgram[cursor ? 1 : 0].status==Display13WM::Status::Complete;
+#ifdef KERNEL
+		if(busyReentry) {wexDSIWMRecover[0]=1;++wexDSIWMRecover[2];}
+#endif
+		IOLockUnlock(c.lock);
+		if(busyReentry) {IORecursiveLockUnlock(mutex);return;}
+	}
 	adlnWMSetup(plane,path,cursor);
 	uint64_t record[16] {},inputs[24] {};Display13WM::Program r;uint32_t surface=0,queueIndex=0;bool queued=false;
 	IOLockLock(c.lock);
@@ -10556,11 +11052,12 @@ void XE::adlnWMEnable(OSObject *plane,bool arm,bool cursor) {
 			Display13FBMemory::field<uint32_t>(path,0x32F8+12*queueIndex)==0x13;
 		if(!queued)r.status=Display13WM::Status::Input;
 	}
-	IORecursiveLockUnlock(mutex);
-	if(queued && arm)reinterpret_cast<void (*)(void *)>(callbackXE->adlnWMArmUpdate)(fb);
 	IOLockLock(c.lock);c.pipe[pipe].wmProgramming=false;c.pipe[pipe].wmProgram[cursor ? 1 : 0]=r;
 	if(r.status!=Display13WM::Status::Complete)adlnFault(c.watermarkFaulted,__LINE__);
-	IOLockUnlock(c.lock);record[2]=static_cast<uint32_t>(r.status);
+	IOLockUnlock(c.lock);
+	IORecursiveLockUnlock(mutex);
+	if(queued && arm)reinterpret_cast<void (*)(void *)>(callbackXE->adlnWMArmUpdate)(fb);
+	record[2]=static_cast<uint32_t>(r.status);
 	// Trigger queued is not a VBlank/flip/DSB ACK. No DBUF retirement or
 	// watermarkClockHz qualification occurs here.
 	record[10]=queued;record[11]=queued && arm;record[12]=surface;record[13]=queueIndex;record[14]=pipe;
@@ -10595,7 +11092,7 @@ Display13WM::Latch XE::adlnVerifyWMLatch(IOService *fb,uint64_t nativeHz,uint64_
 		Display13FBMemory::field<uint8_t>(fb,0x4A48) || Display13FBMemory::field<uint32_t>(path,0x35F0)) {
 		result.status=Display13WM::Status::Conflict;return result;
 	}
-	const bool cursor=readout.read(0x70080+bank)&63;
+	const bool cursor=(readout.read(0x70080+bank)&0x27U)!=0;
 	const auto conf=Display13Transcoder::control(readout,pipe,c.transcoders);
 	if(conf==UINT32_MAX) {result.status=Display13WM::Status::Readback;return result;}
 	// Cursor setup may follow primary arm. Keep old slices and pending bits
@@ -10729,6 +11226,9 @@ void XE::display13WMArmUpdate(IOService *fb) {
 				const auto first=Display13FBMemory::field<uint32_t>(fb,0x1F4),second=Display13FBMemory::field<uint32_t>(fb,0x1F8);
 				const auto wells=readout.read(0x45404);
 				const auto observed=Display13FBIRQ::powered(wells,pipe) ? readout.read(0x70084+0x1000*pipe) : UINT32_MAX;
+				const auto primaryObserved=Display13FBIRQ::powered(wells,pipe) ? readout.read(0x7019C+0x1000*pipe) : UINT32_MAX;
+				const auto primaryBaseline=(primaryObserved!=0U && primaryObserved!=UINT32_MAX && (primaryObserved&4095U)==0U) ?
+					primaryObserved : c.pipe[pipe].wmSurface[0];
 				const auto native=Display13WM::directCursorSurface(base,pipe,index,first,second,observed);
 				const auto cursorBaseline=native.valid && native.applied ? native.surface : c.pipe[pipe].wmSurface[1];
 				directCursor[1]=pipe;directCursor[2]=base;directCursor[3]=index;directCursor[4]=first;directCursor[5]=second;
@@ -10742,7 +11242,7 @@ void XE::display13WMArmUpdate(IOService *fb) {
 				directCursor[12]=Display13FBMemory::field<uint8_t>(fb,0x4270);
 				directCursor[13]=Display13FBMemory::field<uint32_t>(path,0x170);
 				intent=Display13WM::triggerSurfaces(reinterpret_cast<const Display13WM::TriggerPacket *>(
-					reinterpret_cast<uint8_t *>(path)+0x32F0),packetCount,c.pipe[pipe].wmSurface[0],cursorBaseline,pipe);
+					reinterpret_cast<uint8_t *>(path)+0x32F0),packetCount,primaryBaseline,cursorBaseline,pipe);
 			}
 			trigger[1]=associated;trigger[2]=intent.valid;trigger[3]=packetCount;
 			trigger[4]=c.pipe[pipe].wmSurface[0];trigger[5]=c.pipe[pipe].wmSurface[1];
@@ -10805,7 +11305,16 @@ void XE::display13WMArmUpdate(IOService *fb) {
 	const auto pending=c.pipe[pipe].wmPending,old=c.dbuf.unretired;
 	Display13FBClockIO clockIO {c.map};const auto actualHz=Display13Clock::read(clockIO,display13ClockVariant()).nativeHz();
 	trigger[9]=path ? Display13FBMemory::field<uint32_t>(path,0x35F0) : UINT32_MAX;
-	if(intent.valid && !trigger[9])result=adlnVerifyWMLatch(fb,actualHz,actualHz);
+	if(intent.valid && !trigger[9]) {
+		result=adlnVerifyWMLatch(fb,actualHz,actualHz);
+		const uint32_t bank=0x1000U*pipe;
+		if(result.status==Display13WM::Status::Readback &&
+		   result.observed!=0U && result.observed!=UINT32_MAX && (result.observed&4095U)==0U &&
+		   (result.lastReg==0x7019CU+bank || result.lastReg==0x70084U+bank)) {
+			c.pipe[pipe].wmSurface[result.lastReg==0x70084U+bank ? 1 : 0]=result.observed;
+			result=adlnVerifyWMLatch(fb,actualHz,actualHz);
+		}
+	}
 	else result.status=Display13WM::Status::Conflict;
 	if(result.status==Display13WM::Status::Complete) {
 		Display13FBDBUFIO readout {c.map};
@@ -10826,6 +11335,36 @@ void XE::display13WMArmUpdate(IOService *fb) {
             callbackXE->dsiFirstWakeLatch=false;
         } else if(result.status==Display13WM::Status::Complete)callbackXE->dsiFirstWakeLatch=false;
     }
+#ifdef KERNEL
+    bool wmRecovered=false;
+    if(pipe==0 && callbackXE->adlnOutputWiring.dsi && c.transcoders.dsi0Pipe==0 && old==0 &&
+       result.status!=Display13WM::Status::Complete && result.status!=Display13WM::Status::Unavailable) {
+        const bool transientSurface=result.status==Display13WM::Status::Readback &&
+            (result.lastReg==0x7019CU || result.lastReg==0x701ACU ||
+             result.lastReg==0x70084U || result.lastReg==0x700ACU);
+        const bool transientRuntime=transientSurface ||
+            result.status==Display13WM::Status::CommitTimeout ||
+            (result.status==Display13WM::Status::Conflict &&
+             (result.check==Display13WM::LatchCheck::Controls ||
+              result.check==Display13WM::LatchCheck::None));
+        if(transientRuntime) {
+            wexDSIWMRecover[0]=1;
+            ++wexDSIWMRecover[1];
+            wexDSIWMRecover[3]=static_cast<uint32_t>(result.status);
+            wexDSIWMRecover[4]=static_cast<uint32_t>(result.check);
+            wexDSIWMRecover[5]=result.lastReg;
+            wexDSIWMRecover[6]=result.expected;
+            wexDSIWMRecover[7]=result.observed;
+            wexDSIWMRecover[8]=pending;
+            wexDSIWMRecover[9]=trigger[9];
+            wexDSIWMRecover[10]=result.frameBefore;
+            wexDSIWMRecover[11]=result.frameAfter;
+            result.status=Display13WM::Status::Unavailable;
+            result.check=Display13WM::LatchCheck::AwaitingFlip;
+            wmRecovered=true;
+        }
+    }
+#endif
 	c.pipe[pipe].wmLatch=result;c.pipe[pipe].wmCommitting=false;
 	if(result.status!=Display13WM::Status::Complete && result.status!=Display13WM::Status::Unavailable)adlnFault(c.watermarkFaulted,__LINE__);
 	record[0]=1;record[1]=static_cast<uint32_t>(result.status);record[2]=pending;record[3]=c.pipe[pipe].wmPending;
@@ -10890,6 +11429,11 @@ void XE::display13WMArmUpdate(IOService *fb) {
     uint64_t pixels[88] {};
     const bool pixelsRecorded=result.status==Display13WM::Status::Complete && adlnObserveScanoutPixels(pipe,pixels);
 	IOLockUnlock(c.lock);IORecursiveLockUnlock(mutex);
+#ifdef KERNEL
+	if(wmRecovered) {
+		IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIWMRecover",wexDSIWMRecover,sizeof(wexDSIWMRecover));
+	}
+#endif
     if(pixelsRecorded) {
         char key[64];snprintf(key,sizeof(key),"N97FBScanoutPixelsPipe%uSample%u",pipe,static_cast<unsigned>(pixels[1]));
         IORegistryEntry::getRegistryRoot()->setProperty(key,pixels,sizeof(pixels));
@@ -11850,6 +12394,8 @@ bool XE::adlnPowerReference(void *power,uint32_t operation,uint32_t domain) {
 		}
 		check[15]=releaseAllowed;
 		gateEvidence[7]=releaseAllowed;
+		const bool pw2WasOn=io.readable(Display13Power::Driver) && (io.read(Display13Power::Driver)&0x000FU)==0x000FU;
+		if(pw2WasOn && (operation==2 || operation==4 || operation==6))display13AudioCaptureFreqLocked(c.map);
 		if(releaseAllowed)switch(operation) {
 			case 1: result=c.bridge.getPG(io,domain);break;
 			case 2: result=c.bridge.putPG(io,domain);break;
@@ -11858,6 +12404,11 @@ bool XE::adlnPowerReference(void *power,uint32_t operation,uint32_t domain) {
 			case 5: result=c.bridge.getAUX(io,domain);break;
             case 6: result=c.bridge.putAUX(io,domain);break;
             default: result.status=Display13Power::Status::InvalidDomains;break;
+		}
+		if(!pw2WasOn && (operation==1 || operation==3 || operation==5) &&
+		   result.status==Display13Power::Status::Complete &&
+		   io.readable(Display13Power::Driver) && (io.read(Display13Power::Driver)&0x000FU)==0x000FU) {
+			(void)display13AudioRestoreFreqLocked(c.map);
 		}
 		if(releaseScope.held) {
 			auto &irq=display13FBIRQ;Display13FBIRQIO irqIO {irq.base};const auto saved=IOSimpleLockLockDisableInterrupt(irq.lock);

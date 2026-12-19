@@ -77,135 +77,118 @@ int XE::beginDSIFramebufferWriter(IOService *fb) {
 #ifdef KERNEL
 static uint32_t wexDSIPW2PruneAttempts {0};
 
-// On Xe-LPD (Display 13), Pipe A + VDSC/Splitter + Combo A/B DSI depend only on PW1 + Pipe A
-// (Linux v6.12 intel_display_power_map.c & intel_vdsc.c). UEFI leaves PW2 + Pipe B + Pipe C
-// requested in 0x45404 (0xFC0F), which Display13Power marks as borrowed. Once Pipe A DSI is
-// live and no external display uses Pipe B/C or TC ports, release Pipe C -> Pipe B -> PW2 so
-// unused wells power down (0xFC0F -> 0x0C03) while Display13Power::acquire can re-enable them
-// cleanly on future Type-C hotplug.
+// On Huawei MateBook E 2023 (ADL-P / Display 13 + HDEF 8086:51CC iDisp 8086:281c),
+// live testing proved that clearing PipeC/PipeB in 0x45404 (0xFC0F -> 0x0C0F)
+// causes the iDisp HDA codec (Address 2) to stop answering CORB/RIRB verbs
+// (1.000s timeout per verb), breaking both unplugged-boot hotplug audio and
+// replug (blocking WindowServer's main thread during IOFBSetDisplayMode).
+// Preserve all boot-borrowed 0x45404 power wells (0xFC0F), only snapshot/restore
+// AUD_FREQ_CNTRL (0x65900) and arm the HDA matching notifier once.
 static void dsiPruneUnusedPowerWells() {
     uint32_t expected=0;
     if(!__atomic_compare_exchange_n(&wexDSIPW2PruneDone,&expected,1U,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED))return;
     auto &c=display13FBPower;
-    auto &irq=display13FBIRQ;
-    if(!c.lock || !irq.lock) {
+    if(!c.lock) {
         __atomic_store_n(&wexDSIPW2PruneDone,0U,__ATOMIC_RELEASE);
         return;
     }
     const uint32_t attempt=++wexDSIPW2PruneAttempts;
-    uint32_t receipt[8] {2,0,0,0,0,0,0,0};
-    uint32_t failMask=0;
-    bool pruned=false;
+    uint32_t receipt[8] {3,0,0,0,0,0,0,0};
     IOLockLock(c.lock);
-    auto &st=c.bridge.state;
+    const auto &st=c.bridge.state;
     const bool mapValid=c.map && c.map->getVirtualAddress() && c.map->getLength()==0x1000000;
-    if(!c.engineEnabled)failMask|=1U<<0;
-    if(st.faulted || st.suspended || !st.ready)failMask|=1U<<1;
-    if(!mapValid)failMask|=1U<<2;
-    if(c.transcoders.dsi0Pipe!=0)failMask|=1U<<3;
-    if(c.pipe[1].memoryFramebuffer)failMask|=1U<<4;
-    if(c.pipe[2].memoryFramebuffer)failMask|=1U<<5;
-    if(c.dbuf.selected&6U)failMask|=1U<<6;
-    if(c.bridge.auxBusy())failMask|=1U<<7;
     receipt[3]=st.borrowed;
-    uint32_t refMask=0;
-    {
-        using D=Display13Power::Domain;
-        const unsigned checkDomains[] {
-            static_cast<unsigned>(D::PW2),static_cast<unsigned>(D::PipeB),static_cast<unsigned>(D::PipeC),
-            static_cast<unsigned>(D::DDITC1),static_cast<unsigned>(D::AUXTC1),
-            static_cast<unsigned>(D::DDITC2),static_cast<unsigned>(D::AUXTC2),
-            static_cast<unsigned>(D::DDITC3),static_cast<unsigned>(D::AUXTC3),
-            static_cast<unsigned>(D::DDITC4),static_cast<unsigned>(D::AUXTC4)
-        };
-        for(unsigned i=0;i<arrsize(checkDomains);++i) {
-            if(st.refs[checkDomains[i]])refMask|=1U<<i;
-        }
-    }
-    if(refMask)failMask|=1U<<8;
-    bool irqIdleBC=false;
-    if(!failMask) {
-        const auto saved=IOSimpleLockLockDisableInterrupt(irq.lock);
-        irqIdleBC=!irq.quiescing && !irq.state.faulted &&
-            !(irq.state.active&6U) && !(irq.admittedPipes&6U);
-        IOSimpleLockUnlockEnableInterrupt(irq.lock,saved);
-        if(!irqIdleBC)failMask|=1U<<9;
-    }
-    if(mapValid) {
+    receipt[4]=st.borrowed;
+    if(mapValid && c.engineEnabled && !st.suspended) {
         auto base=reinterpret_cast<volatile uint8_t *>(c.map->getVirtualAddress());
         auto rd=[base](uint32_t r)->uint32_t{return *reinterpret_cast<volatile uint32_t *>(base+r);};
-        auto wr=[base](uint32_t r,uint32_t v){*reinterpret_cast<volatile uint32_t *>(base+r)=v;};
         const uint32_t before=rd(0x45404);
         receipt[1]=before;
-        if(!failMask) {
-            bool pipesQuiet=(before!=UINT32_MAX && (before&0x0C03U)==0x0C03U);
-            if(pipesQuiet && Display13FBIRQ::powered(before,1)) {
-                if((rd(0x61400)&0x80000000U) || (rd(0x71008)&0xC0000000U) || (rd(0x71180)&0x80000000U) ||
-                   (rd(Display13FBIRQ::PipeIIR(1)+4)&~rd(Display13FBIRQ::PipeIIR(1)-4)))pipesQuiet=false;
+        receipt[2]=before;
+        uint32_t pinBufAfter=0;
+        bool pinBufEnabled=false;
+        if(before!=UINT32_MAX && (before&0x000FU)==0x000FU) {
+            const uint32_t f=rd(0x65900);
+            receipt[5]=f;
+            if(f && f!=UINT32_MAX)display13AudioSaveFreqLocked(f);
+            else (void)display13AudioRestoreFreqLocked(c.map);
+            Display13FBSSTIO io{c.map};
+            uint32_t pinBufBefore=0,wakeBefore=0,wakeAfter=0;
+            (void)Display13Audio::ensureAudPinBuf(io,pinBufBefore,pinBufAfter,pinBufEnabled);
+            if(pinBufEnabled) {
+                (void)Display13Audio::pulseCodecWake(io,wakeBefore,wakeAfter);
             }
-            if(pipesQuiet && Display13FBIRQ::powered(before,2)) {
-                if((rd(0x62400)&0x80000000U) || (rd(0x72008)&0xC0000000U) || (rd(0x72180)&0x80000000U) ||
-                   (rd(Display13FBIRQ::PipeIIR(2)+4)&~rd(Display13FBIRQ::PipeIIR(2)-4)))pipesQuiet=false;
-            }
-            if(!pipesQuiet)failMask|=1U<<10;
-            receipt[5]=pipesQuiet ? 1U : 0U;
-            if(pipesQuiet) {
-                using D=Display13Power::Domain;
-                struct Step { D dom; uint32_t req; uint32_t stat; uint32_t flag; };
-                const Step steps[] {
-                    {D::PipeC, 1U<<15, 1U<<14, 1U<<1},
-                    {D::PipeB, 1U<<13, 1U<<12, 1U<<2},
-                    {D::PW2,   1U<<3,  1U<<2,  1U<<3},
-                };
-                for(const auto &s:steps) {
-                    const uint32_t cur=rd(0x45404);
-                    if(cur==UINT32_MAX || (cur&0x0C03U)!=0x0C03U)break;
-                    const uint32_t dmask=Display13Power::bit(s.dom);
-                    if(cur&s.req) {
-                        wr(0x45404,cur&~s.req);
-                        for(unsigned us=0;us<500;++us) {
-                            if(!(rd(0x45404)&s.stat))break;
-                            IODelay(1);
-                        }
-                    }
-                    if(!(rd(0x45404)&s.req)) {
-                        st.borrowed&=~dmask;
-                        st.owned&=~dmask;
-                        receipt[5]|=s.flag;
-                    }
-                }
-                receipt[2]=rd(0x45404);
-                receipt[4]=st.borrowed;
-                receipt[6]=1U;
-                pruned=true;
-                IOLog("WEX-DSI pruned unused power wells (attempt=%u): 0x45404 0x%08x -> 0x%08x (borrowed 0x%x -> 0x%x flags=0x%x)\n",
-                      attempt,receipt[1],receipt[2],receipt[3],receipt[4],receipt[5]);
-            }
-        } else {
-            receipt[2]=before;
-            receipt[4]=st.borrowed;
-            receipt[5]=refMask;
         }
+        receipt[6]=pinBufAfter;
+        receipt[7]=(attempt<<16) | (pinBufEnabled ? 1U : 0U);
+    } else {
+        receipt[7]=(attempt<<16);
     }
-    receipt[7]=(attempt<<16)|(failMask&0xFFFFU);
     IOLockUnlock(c.lock);
     IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIPowerWellPrune",receipt,sizeof(receipt));
-    __atomic_store_n(&wexDSIPW2PruneDone,(pruned || attempt>=16U) ? 2U : 0U,__ATOMIC_RELEASE);
+    display13AudioArmNotifier();
+    __atomic_store_n(&wexDSIPW2PruneDone,2U,__ATOMIC_RELEASE);
 }
+#endif
+
+#ifdef KERNEL
+static uint64_t wexDSIFlipBlocked[8] {};
 #endif
 
 uint32_t XE::wrapDSIFlipTransaction(IOService *fb,void *transaction,uint64_t options,void *params) {
     const int token=beginDSIFramebufferWriter(fb);if(token<0) {
+#ifdef KERNEL
+        auto &c=display13FBPower;
+        uint64_t mask=0;
+        if(!c.lock)mask|=1ULL<<0;
+        if(dsiFixedMode.changingThread)mask|=1ULL<<1;
+        if(dsiFixedMode.presentationFault)mask|=1ULL<<2;
+        if(callbackXE->dsiStopAttempted)mask|=1ULL<<3;
+        if(callbackXE->dsiRuntimePower.sleeping)mask|=1ULL<<4;
+        if(!callbackXE->dsiResourcesReady)mask|=1ULL<<5;
+        if(c.memoryFaulted)mask|=1ULL<<6;
+        if(c.clockFaulted)mask|=1ULL<<7;
+        if(c.bridge.state.faulted)mask|=1ULL<<8;
+        if(c.bridge.state.suspended)mask|=1ULL<<9;
+        if(c.dbuf.faulted)mask|=1ULL<<10;
+        if(c.watermarkFaulted)mask|=1ULL<<11;
+        if(c.pipe[0].memoryFramebuffer!=fb)mask|=1ULL<<12;
+        if(c.pipe[0].destroyingPath)mask|=1ULL<<13;
+        if(!callbackXE->dsiNativeWriterHooksReady)mask|=1ULL<<14;
+        const uint64_t count=__atomic_fetch_add(&wexDSIFlipBlocked[1],1ULL,__ATOMIC_RELAXED)+1ULL;
+        if(count==1ULL || (count&63ULL)==0ULL) {
+            wexDSIFlipBlocked[0]=1ULL;
+            wexDSIFlipBlocked[2]=mask;
+            wexDSIFlipBlocked[3]=options;
+            wexDSIFlipBlocked[4]=c.pipe[0].wmPending;
+            wexDSIFlipBlocked[5]=c.dbuf.unretired;
+            wexDSIFlipBlocked[6]=static_cast<uint64_t>(c.pipe[0].wmLatch.status);
+            wexDSIFlipBlocked[7]=c.pipe[0].wmLatch.lastReg;
+            IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIFlipBlocked",wexDSIFlipBlocked,sizeof(wexDSIFlipBlocked));
+        }
+#endif
         recordDSIClient(fb,13,options,kIOReturnNotReady);return kIOReturnNotReady;
     }
 #ifdef KERNEL
     if(token==1 && callbackXE->dsiProfile.dualLink) {
         __atomic_fetch_add(&wexDSIFlipDiag[6],1U,__ATOMIC_RELAXED);
+        if(callbackXE->dsiProfile.commandMode) {
+            __atomic_store_n(&wexDSIPendingFlip,0U,__ATOMIC_RELEASE);
+            __atomic_store_n(&wexDSIPendingFlipVbls,0U,__ATOMIC_RELAXED);
+            __atomic_store_n(&wexDSIPendingFlipRearms,0U,__ATOMIC_RELAXED);
+        }
         if(__atomic_load_n(&wexDSIDCSBlanked,__ATOMIC_RELAXED))
             __atomic_fetch_add(&wexDSIDCSDiag[18],1U,__ATOMIC_RELAXED);
     }
 #endif
     const auto result=FunctionCast(wrapDSIFlipTransaction,callbackXE->orgDSITransaction[0])(fb,transaction,options,params);
+#ifdef KERNEL
+    if(token==1 && callbackXE->dsiProfile.dualLink && callbackXE->dsiProfile.commandMode && result==kIOReturnSuccess) {
+        __atomic_store_n(&wexDSIPendingFlipVbls,0U,__ATOMIC_RELAXED);
+        __atomic_store_n(&wexDSIPendingFlipRearms,0U,__ATOMIC_RELAXED);
+        __atomic_store_n(&wexDSIPendingFlip,1U,__ATOMIC_RELEASE);
+    }
+#endif
     endDSINativeWriter(token);
 #ifdef KERNEL
     if(token==1 && callbackXE->dsiProfile.dualLink &&
@@ -281,7 +264,11 @@ uint32_t XE::wrapDSISetAttribute(IOService *fb,uint32_t attribute,uintptr_t valu
             }
         }
         const auto result=FunctionCast(wrapDSISetAttribute,callbackXE->orgDSIAttributes[0])(fb,attribute,value);
-        endDSINativeWriter(token);return result;
+        endDSINativeWriter(token);
+#ifdef KERNEL
+        if(fb && Display13FBMemory::field<uint32_t>(fb,0x1DC)>=1)display13AudioEnsureValidForFB(fb);
+#endif
+        return result;
     }();
     recordDSIClient(fb,7,attribute,result);
     recordDSIAttribute(fb,7,attribute,value,result);
@@ -321,7 +308,7 @@ void XE::publishDSIBacklight() {
     IOLockUnlock(c.lock);
     IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIBacklight",receipt,sizeof(receipt));
 #ifdef KERNEL
-    IORegistryEntry::getRegistryRoot()->setProperty("WEXDRRBuild","Stage2-v3-AB2r12-20261214");
+    IORegistryEntry::getRegistryRoot()->setProperty("WEXDRRBuild","Stage2-v3-AB2r26-DSIRotation-20261219");
 #endif
 }
 

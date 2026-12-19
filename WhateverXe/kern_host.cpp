@@ -229,6 +229,11 @@ void XeHost::processKext(KernelPatcher &patcher,size_t index,mach_vm_address_t a
    const auto eventLength=hostFunctionExtent(event,address,size);
    const bool paging=eventLength && HostPowerContract::paging(reinterpret_cast<const uint8_t *>(event),eventLength,hostInstructionSize);
    xe.setHostFramebufferEvent(paging?event:0);
+#ifdef KERNEL
+   const auto deliver=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN13IOFramebuffer30deliverFramebufferNotificationEiPv",address,size);
+   patcher.clearError();
+   xe.setHostFramebufferNotify(deliver>=address && deliver<address+size ? deliver : 0);
+#endif
    IORegistryEntry::getRegistryRoot()->setProperty("WEXHostPagingContractReady",paging);
    IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIWakeRecoveryReady",ready);
   }
