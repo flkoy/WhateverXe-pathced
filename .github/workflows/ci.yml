@@ -6,6 +6,12 @@ on:
     tags: ['*']
   pull_request:
   workflow_dispatch:
+    inputs:
+      companion_only:
+        description: Build only DRRCompanion.kext
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -44,12 +50,15 @@ jobs:
       - name: CPU tests
         run: echo 'CPU tests already passed in run 50813169508'
       - name: Build DEBUG
+        if: ${{ !inputs.companion_only }}
         run: python3 tools/build.py --output build/DEBUG
       - name: Build RELEASE
+        if: ${{ !inputs.companion_only }}
         run: python3 tools/build.py --release --output build/RELEASE
       - name: Build DRRCompanion
         run: python3 drr_companion/build_companion.py
       - name: Package
+        if: ${{ !inputs.companion_only }}
         shell: bash
         env:
           RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
