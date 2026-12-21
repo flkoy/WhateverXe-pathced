@@ -22,10 +22,11 @@ base = [
     'xcrun', 'clang++', '-arch', 'x86_64', '-std=c++17', '-O2', '-g',
     '-fapple-kext', '-fno-exceptions', '-fno-rtti', '-fno-stack-protector',
     '-fno-builtin', '-fno-asynchronous-unwind-tables', '-mno-red-zone',
-    '-fno-use-cxa-atexit', '-fno-common', '-nostdinc',
-    '-mmacosx-version-min=10.6', '-DAPPLE_KEXT_ASSERTIONS=1',
+    '-nostdinc', '-mmacosx-version-min=10.6', '-DAPPLE_KEXT_ASSERTIONS=1',
     '-DKERNEL', '-DKERNEL_PRIVATE', '-DDRIVER_PRIVATE', '-D__APPLE__', '-D__MACH__',
-    '-DAPPLE', '-DNeXT', '-DPRODUCT_NAME=' + name, '-DMODULE_VERSION=' + version,
+    '-DAPPLE', '-DNeXT', '-fno-common', '-fasm-blocks', '-mmmx', '-msse', '-msse2',
+    '-msse3', '-mssse3', '-mfpmath=sse', '-ftree-vectorize', '-fno-non-call-exceptions',
+    '-DPRODUCT_NAME=' + name, '-DMODULE_VERSION=' + version,
     '-I' + str(SDK / 'Headers'), '-I' + str(LILU),
     '-Wall', '-Wno-unused-parameter', '-Wno-deprecated-declarations', '-Wno-unused-function',
     '-Wno-unused-variable', '-Wno-ossharedptr-misuse',
@@ -47,6 +48,7 @@ libs = {x: '10.0.0' for x in [
     'com.apple.kpi.bsd', 'com.apple.kpi.dsep', 'com.apple.kpi.iokit',
     'com.apple.kpi.libkern', 'com.apple.kpi.mach', 'com.apple.kpi.unsupported'
 ]}
+libs['com.apple.iokit.IOPCIFamily'] = '1.1'
 libs['as.vit9696.Lilu'] = '1.2.0'
 ident = 'com.huawei.DRRCompanion'
 info = {
@@ -72,10 +74,13 @@ info = {
 (bundle / 'Info.plist').write_bytes(plistlib.dumps(info))
 subprocess.run(['xcrun', 'strip', '-S', str(exe)], check=True)
 
+symbols = subprocess.check_output(['xcrun', 'nm', str(exe)], text=True)
+if ' _kmod_info' not in symbols:
+    raise RuntimeError('Missing required _kmod_info symbol in DRRCompanion!')
 unresolved = subprocess.check_output(['xcrun', 'nm', '-u', str(exe)], text=True)
 if 'cxa_atexit' in unresolved.lower():
     raise RuntimeError('Found forbidden __cxa_atexit symbol:\n' + unresolved)
-print('CLEAN: ZERO CXA SYMBOLS IN DRRCompanion!')
+print('CLEAN: _kmod_info PRESENT AND ZERO CXA SYMBOLS IN DRRCompanion!')
 
 zip_path = DIST / 'DRRCompanion-RELEASE.zip'
 with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zf:
