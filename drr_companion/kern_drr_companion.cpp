@@ -8,7 +8,6 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOService.h>
-#include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
@@ -945,3 +944,16 @@ PluginConfiguration ADDPR(config) {
     static_cast<KernelVersion>(26),
     drrCompanionStart
 };
+
+// Match Xcode's kext lifecycle and WhateverXe/kern_start.cpp.
+// OpenCore's KextFindKmodAddress requires exported _kmod_info.
+extern "C" {
+extern kern_return_t _start(kmod_info_t *, void *);
+extern kern_return_t _stop(kmod_info_t *, void *);
+extern kern_return_t DRRCompanion_kern_start(kmod_info_t *, void *);
+extern kern_return_t DRRCompanion_kern_stop(kmod_info_t *, void *);
+__attribute__((visibility("default"))) KMOD_EXPLICIT_DECL(com.huawei.DRRCompanion, "1.0.0", _start, _stop)
+__attribute__((visibility("hidden"))) kmod_start_func_t *_realmain = DRRCompanion_kern_start;
+__attribute__((visibility("hidden"))) kmod_stop_func_t *_antimain = DRRCompanion_kern_stop;
+__attribute__((visibility("hidden"))) int _kext_apple_cc = __APPLE_CC__;
+}
