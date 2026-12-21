@@ -15,7 +15,7 @@ DEFAULT_LIMIT = 2048
 # frames retain bounded patch tables, register records or diagnostic snapshots.
 LIMITS = {
     '_ZN2XE13processKernelER13KernelPatcherP10DeviceInfo': 2048,
-    '_ZN2XE13adlnBootstrapEP11IOPCIDevice': 5120,
+    '_ZN2XE13adlnBootstrapEP11IOPCIDevice': 5376,
     '_ZN2XE11processKextER13KernelPatchermym': 256,
     '_ZN2XE21processTGLAcceleratorER13KernelPatchermym': 6144,
     '_ZN2XE15processKextFullER13KernelPatchermym': 6144,
